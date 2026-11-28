@@ -210,6 +210,22 @@ receiver needs an interactive PIN. For example, pipe Streamlink output with
 With a running daemon, `play` accepts a file or URL and uses the first free
 display if you omit the target. Use `doubletake ctl disconnect TARGET` to stop early.
 
+## Apple TV remote
+
+On Apple TVs that advertise AirPlay remote control, reuse a saved AirPlay PIN
+pairing or pair from the terminal with the PIN shown on the TV.
+
+```sh
+doubletake remote -target apple-tv.local pair
+doubletake remote -target apple-tv.local
+doubletake remote -target apple-tv.local pause
+```
+
+Interactive keys are **Space** or **p** to toggle playback, **9** and **0** to
+lower and raise volume, and **q** to quit. The `play`, `pause`, `play-pause`,
+`volume-up`, and `volume-down` commands control the Apple TV's active player
+and output. Volume adjustment depends on the connected audio equipment.
+
 ## Multiple receivers
 
 Start the daemon, then control it from another terminal:

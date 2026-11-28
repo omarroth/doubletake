@@ -428,7 +428,11 @@ func (c *AirPlayClient) pairSetupTransient(ctx context.Context) error {
 // StartPINDisplay triggers the PIN display on the receiver.
 // Call this before prompting the user so the PIN is visible when they're asked.
 func (c *AirPlayClient) StartPINDisplay() error {
-	c.pairType = c.pinPairingType()
+	return c.startPINDisplay(c.pinPairingType())
+}
+
+func (c *AirPlayClient) startPINDisplay(pairType int) error {
+	c.pairType = pairType
 	if _, err := c.httpRequest("POST", "/pair-pin-start", "", nil, c.pinStartHeaders()); err != nil {
 		var statusErr *HTTPStatusError
 		if errors.As(err, &statusErr) && statusErr.StatusCode == 453 {
@@ -442,9 +446,13 @@ func (c *AirPlayClient) StartPINDisplay() error {
 
 // pairWithPIN performs PIN-based pairing.
 func (c *AirPlayClient) pairWithPIN(ctx context.Context, pin string) error {
+	return c.pairWithPINType(ctx, pin, c.pinPairingType())
+}
+
+func (c *AirPlayClient) pairWithPINType(ctx context.Context, pin string, pairType int) error {
 	c.pairedTransient = false
 	c.pairingProtocol = pairingProtocolUnknown
-	c.pairType = c.pinPairingType()
+	c.pairType = pairType
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

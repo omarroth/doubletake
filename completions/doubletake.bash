@@ -44,13 +44,17 @@ _doubletake()
     _init_completion -n = || return
 
     if ((cword == 1)) && [[ $cur != -* ]]; then
-        _doubletake_complete_words ctl
+        _doubletake_complete_words 'ctl remote'
         return
     fi
     if [[ ${words[1]} == ctl ]]; then
         words=("${words[@]:1}")
         ((cword--))
         _doubletake_ctl
+        return
+    fi
+    if [[ ${words[1]} == remote ]]; then
+        _doubletake_remote
         return
     fi
 
@@ -85,6 +89,38 @@ _doubletake()
         -device-id -fps -h -help -hwaccel -no-audio -no-video -no-cursor -pair -port \
         -port-range -resolution -s -socket -target -target-latency-ms -test \
         -version -video-codec -video-source -x11-window-id -x11-window-name
+}
+
+_doubletake_remote()
+{
+    local i option='' options_done=false assigned=false
+    for ((i = 2; i < cword; i++)); do
+        [[ $options_done == false ]] || return
+        case ${words[i]} in
+            --) options_done=true ;;
+            -target|--target|-port|--port|-device-id|--device-id|-creds|--creds|-cred-backend|--cred-backend)
+                if ((i + 1 == cword)); then option=${words[i]}; else ((i++)); fi
+                ;;
+            -*) ;;
+            *) return ;;
+        esac
+    done
+    if [[ $options_done == false && -z $option && $cur == -*=* ]]; then
+        option=${cur%%=*}
+        cur=${cur#*=}
+        assigned=true
+    fi
+    option=${option#-}
+    option=${option#-}
+    case $option in
+        target|port|device-id|creds|cred-backend) _doubletake_complete_value && return ;;
+    esac
+    if [[ $assigned == true ]]; then return; fi
+    if [[ $options_done == false && $cur == -* ]]; then
+        _doubletake_complete_flags -target -port -device-id -creds -cred-backend -h -help
+    else
+        _doubletake_complete_words 'pair play pause play-pause volume-up volume-down'
+    fi
 }
 
 _doubletake_ctl()

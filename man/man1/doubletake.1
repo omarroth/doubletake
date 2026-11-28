@@ -9,6 +9,12 @@ doubletake \- AirPlay screen mirroring sender for Linux
 .RI [ flags ]
 .I command
 .RI [ args ]
+.br
+.B doubletake remote
+.B \-target
+.I host
+.RI [ flags ]
+.RI [ command ]
 .SH DESCRIPTION
 .B doubletake
 is an AirPlay screen mirroring sender that streams your Linux desktop to Apple TV
@@ -220,6 +226,16 @@ Run in daemon mode:
 .TP
 Debug mode with verbose logging:
 .B doubletake \-target 192.168.1.77 \-debug
+.SH APPLE TV REMOTE
+Control playback on an Apple TV that advertises AirPlay remote control.
+The remote reuses a saved PIN pairing or accepts a PIN shown on the TV with
+the \fBpair\fR command. Run \fBdoubletake remote \-help\fR for connection and
+credential options.
+.PP
+The commands are \fBpair\fR, \fBplay\fR, \fBpause\fR, \fBplay-pause\fR,
+\fBvolume-up\fR, and \fBvolume-down\fR. Without a command, Space or p toggles
+playback, 9 lowers volume, 0 raises volume, and q exits. Volume adjustment
+depends on the Apple TV's audio output.
 .SH DAEMON MODE
 Start the daemon with \fBdoubletake \-daemonize\fR and control it with
 \fBdoubletake ctl\fR. To use a custom control socket, pass

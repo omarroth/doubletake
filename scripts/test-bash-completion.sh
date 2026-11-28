@@ -84,6 +84,18 @@ expect -hwaccel
 
 complete_line _doubletake 'doubletake ct' doubletake ct
 expect ctl
+complete_line _doubletake 'doubletake re' doubletake re
+expect remote
+complete_line _doubletake 'doubletake remote -target apple-tv.local vol' doubletake remote -target apple-tv.local vol
+expect volume-up
+expect volume-down
+complete_line _doubletake 'doubletake remote --cred-backend=k' doubletake remote --cred-backend = k
+expect keyring
+complete_line _doubletake 'doubletake remote --device-' doubletake remote --device-
+expect --device-id
+complete_line _doubletake 'doubletake remote -- pa' doubletake remote -- pa
+expect pair
+expect pause
 complete_line _doubletake 'doubletake ctl con' doubletake ctl con
 expect connect
 complete_line _doubletake 'doubletake ctl pl' doubletake ctl pl
@@ -117,12 +129,12 @@ complete_line _doubletake 'doubletake ctl play clip' doubletake ctl play clip
 expect 'clip with spaces.mkv'
 
 # Detect drift between shipped completion lists and actual command help.
-for mode in sender ctl; do
+for mode in sender ctl remote; do
     command=("$sender")
     command_words=(doubletake)
-    if [[ $mode == ctl ]]; then
-        command+=(ctl)
-        command_words+=(ctl)
+    if [[ $mode != sender ]]; then
+        command+=("$mode")
+        command_words+=("$mode")
     fi
     "${runner[@]}" "${command[@]}" -help > "$scratch/help" 2>&1
     sed -nE 's/^  (-[^ ,]+)([ ,].*)?$/\1/p' "$scratch/help" | sort -u > "$scratch/flags"

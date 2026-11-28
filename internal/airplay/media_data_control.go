@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	mediaDataControlHeaderSize       = 32
-	mediaDataControlMessageSizeLimit = 1024 * 1024
+	dataStreamHeaderSize       = 32
+	dataStreamMessageSizeLimit = 1024 * 1024
 
 	dynamicLatencyMinimumReportDuration = 5
 	dynamicLatencyPromotionWindow       = 60
@@ -26,13 +26,13 @@ const (
 	dynamicLatencyWorstGlitches         = 1.0
 )
 
-type mediaDataControlMessage struct {
+type dataStreamFrame struct {
 	messageType [4]byte
 	command     [4]byte
 	replyToken  uint64
 	status      uint32
 	payload     []byte
-	header      [mediaDataControlHeaderSize]byte
+	header      [dataStreamHeaderSize]byte
 }
 
 type audioPerformanceReport struct {
@@ -51,16 +51,15 @@ type serializedHistogram struct {
 	samples      []uint64
 }
 
-// newMediaDataControlChannel constructs the sender side of AirPlay's
-// MediaDataControl DataStream. The seed selects a distinct pair of keys from
+// newDataStreamChannel constructs the sender side of an encrypted AirPlay DataStream. The seed selects a distinct pair of keys from
 // the pair-verify secret. "Input" and "Output" are named from the sender's
 // perspective: receiver reports use Input and sender replies use Output.
-func newMediaDataControlChannel(conn net.Conn, sharedSecret []byte, seed uint64) (*eventChannel, error) {
+func newDataStreamChannel(conn net.Conn, sharedSecret []byte, seed uint64) (*eventChannel, error) {
 	if conn == nil {
-		return nil, fmt.Errorf("media data control connection is nil")
+		return nil, fmt.Errorf("data stream connection is nil")
 	}
 	if len(sharedSecret) == 0 {
-		return nil, fmt.Errorf("media data control has no pair-verify shared secret")
+		return nil, fmt.Errorf("data stream has no pair-verify shared secret")
 	}
 
 	salt := []byte("DataStream-Salt" + strconv.FormatUint(seed, 10))
@@ -68,11 +67,11 @@ func newMediaDataControlChannel(conn net.Conn, sharedSecret []byte, seed uint64)
 	writeKey := hkdfSHA512(sharedSecret, salt, []byte("DataStream-Output-Encryption-Key"), chacha20poly1305.KeySize)
 	readCipher, err := chacha20poly1305.New(readKey)
 	if err != nil {
-		return nil, fmt.Errorf("create media data control read cipher: %w", err)
+		return nil, fmt.Errorf("create data stream read cipher: %w", err)
 	}
 	writeCipher, err := chacha20poly1305.New(writeKey)
 	if err != nil {
-		return nil, fmt.Errorf("create media data control write cipher: %w", err)
+		return nil, fmt.Errorf("create data stream write cipher: %w", err)
 	}
 	return &eventChannel{conn: conn, readCipher: readCipher, writeCipher: writeCipher}, nil
 }
@@ -89,7 +88,7 @@ func (c *AirPlayClient) dialMediaDataControl(port int, seed uint64) (*eventChann
 	if err != nil {
 		return nil, fmt.Errorf("dial media data control %s: %w", address, err)
 	}
-	channel, err := newMediaDataControlChannel(conn, c.PairKeys.SharedSecret, seed)
+	channel, err := newDataStreamChannel(conn, c.PairKeys.SharedSecret, seed)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
@@ -98,31 +97,31 @@ func (c *AirPlayClient) dialMediaDataControl(port int, seed uint64) (*eventChann
 	return channel, nil
 }
 
-func readMediaDataControlMessage(reader io.Reader) (mediaDataControlMessage, error) {
-	var message mediaDataControlMessage
+func readDataStreamFrame(reader io.Reader) (dataStreamFrame, error) {
+	var message dataStreamFrame
 	if _, err := io.ReadFull(reader, message.header[:]); err != nil {
 		return message, err
 	}
 	messageSize := int(binary.BigEndian.Uint32(message.header[0:4]))
-	if messageSize < mediaDataControlHeaderSize || messageSize > mediaDataControlMessageSizeLimit {
-		return message, fmt.Errorf("invalid media data control message size %d", messageSize)
+	if messageSize < dataStreamHeaderSize || messageSize > dataStreamMessageSizeLimit {
+		return message, fmt.Errorf("invalid DataStream frame size %d", messageSize)
 	}
 	copy(message.messageType[:], message.header[4:8])
 	copy(message.command[:], message.header[16:20])
 	message.replyToken = binary.BigEndian.Uint64(message.header[20:28])
 	message.status = binary.BigEndian.Uint32(message.header[28:32])
-	if payloadSize := messageSize - mediaDataControlHeaderSize; payloadSize > 0 {
+	if payloadSize := messageSize - dataStreamHeaderSize; payloadSize > 0 {
 		message.payload = make([]byte, payloadSize)
 		if _, err := io.ReadFull(reader, message.payload); err != nil {
-			return mediaDataControlMessage{}, fmt.Errorf("read media data control payload: %w", err)
+			return dataStreamFrame{}, fmt.Errorf("read DataStream payload: %w", err)
 		}
 	}
 	return message, nil
 }
 
-func mediaDataControlReply(request mediaDataControlMessage, status uint32) []byte {
-	reply := make([]byte, mediaDataControlHeaderSize)
-	binary.BigEndian.PutUint32(reply[0:4], mediaDataControlHeaderSize)
+func mediaDataControlReply(request dataStreamFrame, status uint32) []byte {
+	reply := make([]byte, dataStreamHeaderSize)
+	binary.BigEndian.PutUint32(reply[0:4], dataStreamHeaderSize)
 	copy(reply[4:8], "rply")
 	copy(reply[8:16], request.header[8:16])
 	copy(reply[16:20], request.command[:])
@@ -144,7 +143,7 @@ func serveMediaDataControl(ctx context.Context, channel *eventChannel, audio *Au
 	defer close(done)
 
 	for {
-		message, err := readMediaDataControlMessage(channel)
+		message, err := readDataStreamFrame(channel)
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 				return nil

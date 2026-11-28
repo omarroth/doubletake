@@ -106,8 +106,11 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "ctl" {
 		os.Exit(daemoncli.Run("doubletake ctl", os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "remote" {
+		os.Exit(runRemote(os.Args[2:]))
+	}
 	flag.Usage = func() {
-		fmt.Fprintln(flag.CommandLine.Output(), "Usage: doubletake [flags] or doubletake ctl [flags] COMMAND")
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: doubletake [flags], doubletake ctl [flags] COMMAND, or doubletake remote [flags] [COMMAND]")
 		flag.PrintDefaults()
 	}
 	if handled, err := airplay.RunAudioOutputGuard(os.Args[1:]); handled {

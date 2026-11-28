@@ -27,12 +27,12 @@ func testSerializedGlitchHistogram(samples ...interface{}) map[string]interface{
 }
 
 func testMediaDataMessage(messageType, command string, replyToken uint64, payload []byte) []byte {
-	message := make([]byte, mediaDataControlHeaderSize+len(payload))
+	message := make([]byte, dataStreamHeaderSize+len(payload))
 	binary.BigEndian.PutUint32(message[0:4], uint32(len(message)))
 	copy(message[4:8], messageType)
 	copy(message[16:20], command)
 	binary.BigEndian.PutUint64(message[20:28], replyToken)
-	copy(message[mediaDataControlHeaderSize:], payload)
+	copy(message[dataStreamHeaderSize:], payload)
 	return message
 }
 
@@ -137,7 +137,7 @@ func TestMediaDataControlEncryptedRoundTripAndReportApplication(t *testing.T) {
 	senderConn, receiverConn := net.Pipe()
 	defer receiverConn.Close()
 
-	sender, err := newMediaDataControlChannel(senderConn, secret, seed)
+	sender, err := newDataStreamChannel(senderConn, secret, seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestMediaDataControlEncryptedRoundTripAndReportApplication(t *testing.T) {
 	if _, err := receiver.Write(request); err != nil {
 		t.Fatalf("write receiver report: %v", err)
 	}
-	reply, err := readMediaDataControlMessage(receiver)
+	reply, err := readDataStreamFrame(receiver)
 	if err != nil {
 		t.Fatalf("read sender reply: %v", err)
 	}
@@ -197,9 +197,9 @@ func TestMediaDataControlEncryptedRoundTripAndReportApplication(t *testing.T) {
 }
 
 func TestReadMediaDataControlMessageRejectsInvalidLength(t *testing.T) {
-	header := make([]byte, mediaDataControlHeaderSize)
-	binary.BigEndian.PutUint32(header[:4], mediaDataControlHeaderSize-1)
-	if _, err := readMediaDataControlMessage(bytes.NewReader(header)); err == nil {
+	header := make([]byte, dataStreamHeaderSize)
+	binary.BigEndian.PutUint32(header[:4], dataStreamHeaderSize-1)
+	if _, err := readDataStreamFrame(bytes.NewReader(header)); err == nil {
 		t.Fatal("undersized message accepted")
 	}
 }
