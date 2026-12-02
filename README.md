@@ -62,6 +62,22 @@ Arch users can also use the AUR packages
 [`doubletake-git`](https://aur.archlinux.org/packages/doubletake-git), or
 [`doubletake-bin`](https://aur.archlinux.org/packages/doubletake-bin).
 
+### Nix / NixOS
+
+The flake builds doubletake with FDK-AAC and wraps it with the GStreamer plugins
+it needs (including `vapostproc` and `pipewiresrc`):
+
+```sh
+nix run github:omarroth/doubletake -- -h
+nix profile install github:omarroth/doubletake
+```
+
+On NixOS, add the flake's `overlays.default` and put `pkgs.doubletake` in
+`environment.systemPackages`. Wayland capture still needs PipeWire and a screencast
+portal, and the firewall needs the UDP ports listed under Troubleshooting. The
+systemd user unit is installed to `lib/systemd/user` in the package. `nix develop`
+gives a development shell.
+
 ### macOS and Windows
 
 Download the matching archive and `SHA256SUMS` from
