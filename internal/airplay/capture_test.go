@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -514,6 +515,37 @@ func TestVbvBufferKbit(t *testing.T) {
 				t.Fatalf("vbvBufferKbit(%d, %d) = %d, want %d", tt.bitrate, tt.fps, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestVbvBufferMillis(t *testing.T) {
+	tests := []struct {
+		name         string
+		vbv, bitrate int
+		want         int
+	}{
+		{"two frames at 60 fps", vbvBufferKbit(25000, 60), 25000, 33},
+		{"two frames at 30 fps", vbvBufferKbit(12000, 30), 12000, 67},
+		{"invalid bitrate", 400, 0, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := vbvBufferMillis(tt.vbv, tt.bitrate); got != tt.want {
+				t.Fatalf("vbvBufferMillis(%d, %d) = %d, want %d", tt.vbv, tt.bitrate, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDetectGstEncoderPassesX264VBVInMilliseconds(t *testing.T) {
+	encoder, err := detectGstEncoderWithProbe(CaptureConfig{
+		FPS: 60, Bitrate: 25000, HWAccel: "none",
+	}, func(name string) bool { return name == "x264enc" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(encoder.parts, "vbv-buf-capacity=33") {
+		t.Fatalf("x264 parts = %v, want vbv-buf-capacity=33 (ms)", encoder.parts)
 	}
 }
 
