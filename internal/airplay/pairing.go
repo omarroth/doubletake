@@ -617,6 +617,16 @@ func pairingErrorName(code int) string {
 
 // completeSRPProof sends M3, validates M4, and returns the shared secret.
 func (c *AirPlayClient) completeSRPProof(ctx context.Context, pin string, salt, serverPubB []byte, requireMediaProof bool) ([]byte, error) {
+	headers := c.pairHeaders()
+	if requireMediaProof {
+		headers["X-Apple-HKP"] = strconv.Itoa(pairingTypeTransient)
+	}
+	return hapPairSetupProof(ctx, pin, salt, serverPubB, requireMediaProof, func(m3 []byte) ([]byte, error) {
+		return c.httpRequest("POST", "/pair-setup", "application/octet-stream", m3, headers)
+	})
+}
+
+func hapPairSetupProof(ctx context.Context, pin string, salt, serverPubB []byte, requireMediaProof bool, exchange func([]byte) ([]byte, error)) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -693,11 +703,7 @@ func (c *AirPlayClient) completeSRPProof(ctx context.Context, pin string, salt, 
 		{Tag: tlvPublicKey, Value: padTo(clientPublic, 384)},
 		{Tag: tlvProof, Value: m1Proof[:]},
 	})
-	headers := c.pairHeaders()
-	if requireMediaProof {
-		headers["X-Apple-HKP"] = strconv.Itoa(pairingTypeTransient)
-	}
-	m4Bytes, err := c.httpRequest("POST", "/pair-setup", "application/octet-stream", m3, headers)
+	m4Bytes, err := exchange(m3)
 	if err != nil {
 		return nil, fmt.Errorf("M3: %w", err)
 	}
@@ -735,33 +741,47 @@ func (c *AirPlayClient) completeSRPExchange(ctx context.Context, pin string, sal
 		return err
 	}
 
+	var extra []tlv8Item
+	if c.effectivePairType() == pairingTypeScreenCapture {
+		extra = append(extra, tlv8Item{Tag: tlvACL, Value: []byte(screenCaptureACL)})
+	}
+	identity, err := hapPairSetupIdentity(K, c.PairingID, c.PairKeys, pin != "", extra, func(m5 []byte) ([]byte, error) {
+		return c.httpRequest("POST", "/pair-setup", "application/octet-stream", m5, c.pairHeaders())
+	})
+	if err != nil {
+		return err
+	}
+	c.receiver = identity
+	c.transientSetup = pin == ""
+	c.PairKeys.SharedSecret = K
+	return nil
+}
+
+func hapPairSetupIdentity(K []byte, pairingID string, keys *PairKeys, authenticate bool, extra []tlv8Item, exchange func([]byte) ([]byte, error)) (*ReceiverIdentity, error) {
 	// M5: Exchange Ed25519 keys over encrypted channel
 	hkdfSalt := []byte("Pair-Setup-Encrypt-Salt")
 	hkdfInfo := []byte("Pair-Setup-Encrypt-Info")
 	sessionKey := hkdfSHA512(K, hkdfSalt, hkdfInfo, 32)
 
-	clientID := []byte(c.PairingID)
+	clientID := []byte(pairingID)
 
 	sigSalt := []byte("Pair-Setup-Controller-Sign-Salt")
 	sigInfo := []byte("Pair-Setup-Controller-Sign-Info")
 	sigKey := hkdfSHA512(K, sigSalt, sigInfo, 32)
 
-	sigInput := bytes.Join([][]byte{sigKey, clientID, c.PairKeys.Ed25519Public}, nil)
-	signature := ed25519.Sign(c.PairKeys.Ed25519Private, sigInput)
+	sigInput := bytes.Join([][]byte{sigKey, clientID, keys.Ed25519Public}, nil)
+	signature := ed25519.Sign(keys.Ed25519Private, sigInput)
 
 	subTLVItems := []tlv8Item{
 		{Tag: tlvIdentifier, Value: clientID},
-		{Tag: tlvPublicKey, Value: c.PairKeys.Ed25519Public},
+		{Tag: tlvPublicKey, Value: keys.Ed25519Public},
 		{Tag: tlvSignature, Value: signature},
 	}
-	if c.effectivePairType() == pairingTypeScreenCapture {
-		subTLVItems = append(subTLVItems, tlv8Item{Tag: tlvACL, Value: []byte(screenCaptureACL)})
-	}
-	subTLV := tlv8EncodeOrdered(subTLVItems)
+	subTLV := tlv8EncodeOrdered(append(subTLVItems, extra...))
 
 	aead, err := chacha20poly1305.New(sessionKey)
 	if err != nil {
-		return fmt.Errorf("chacha20: %w", err)
+		return nil, fmt.Errorf("chacha20: %w", err)
 	}
 	nonce := make([]byte, 12)
 	copy(nonce[4:], "PS-Msg05")
@@ -771,37 +791,20 @@ func (c *AirPlayClient) completeSRPExchange(ctx context.Context, pin string, sal
 		{Tag: tlvEncryptedData, Value: encrypted},
 		{Tag: tlvState, Value: []byte{0x05}},
 	})
-	m6Bytes, err := c.httpRequest("POST", "/pair-setup", "application/octet-stream", m5, c.pairHeaders())
+	m6Bytes, err := exchange(m5)
 	if err != nil {
-		return fmt.Errorf("M5: %w", err)
+		return nil, fmt.Errorf("M5: %w", err)
 	}
 
 	m6 := tlv8Decode(m6Bytes)
 	if err := pairingResponseError("pair-setup M6", m6); err != nil {
-		return err
+		return nil, err
 	}
 
-	if pin != "" {
-		// A long-term pairing must learn whom it paired with. M6 carries the
-		// receiver's identifier and Ed25519 key, signed, under keys derived
-		// from the PIN -- so only the device that showed the PIN could have
-		// produced it. Every later pair-verify checks against what is
-		// recorded here. Before this, M6 was never read, the receiver's key
-		// was never known, and pair-verify could not tell the paired receiver
-		// from anything else answering at its address.
-		identity, err := receiverIdentityFromM6(K, sessionKey, m6)
-		if err != nil {
-			return err
-		}
-		c.receiver = identity
-		c.transientSetup = false
-	} else {
-		c.receiver = nil
-		c.transientSetup = true
+	if authenticate {
+		return receiverIdentityFromM6(K, sessionKey, m6)
 	}
-
-	c.PairKeys.SharedSecret = K
-	return nil
+	return nil, nil
 }
 
 // receiverIdentityFromM6 decrypts and verifies the receiver's identity in
@@ -852,129 +855,11 @@ func (c *AirPlayClient) PairVerify(ctx context.Context) error {
 
 func (c *AirPlayClient) hapPairVerify(ctx context.Context) error {
 	verifyHeaders := c.pairVerifyHeaders()
-	// Generate ephemeral X25519 key pair
-	var clientPrivate, clientPublic [32]byte
-	if _, err := rand.Read(clientPrivate[:]); err != nil {
-		return fmt.Errorf("generate X25519 private key: %w", err)
-	}
-	curve25519.ScalarBaseMult(&clientPublic, &clientPrivate)
-
-	// V1: Send our ephemeral X25519 public key only.
-	// The Ed25519 long-term key was already exchanged during pair-setup M5.
-	v1 := tlv8EncodeOrdered([]tlv8Item{
-		{Tag: tlvState, Value: []byte{0x01}},
-		{Tag: tlvPublicKey, Value: clientPublic[:]},
+	shared, err := hapVerify(ctx, c.PairingID, c.PairKeys.Ed25519Private, c.receiver, c.transientSetup, func(_ byte, message []byte) ([]byte, error) {
+		return c.httpRequest("POST", "/pair-verify", "application/octet-stream", message, verifyHeaders)
 	})
-	dbg("[PAIR-VERIFY] V1: sending %d-byte X25519 public key", len(clientPublic[:]))
-	v2Bytes, err := c.httpRequest("POST", "/pair-verify", "application/octet-stream", v1, verifyHeaders)
 	if err != nil {
-		return fmt.Errorf("V1: %w", err)
-	}
-
-	v2 := tlv8Decode(v2Bytes)
-	if err := pairingResponseError("pair-verify V2", v2); err != nil {
 		return err
-	}
-
-	serverKeyData := v2[tlvPublicKey]
-	serverEncrypted := v2[tlvEncryptedData]
-	dbg("[PAIR-VERIFY] V2: server pubkey=%d bytes, encrypted=%d bytes", len(serverKeyData), len(serverEncrypted))
-
-	if len(serverKeyData) < 32 {
-		return fmt.Errorf("V2: server public key too short")
-	}
-
-	// Extract server's X25519 public key
-	var serverPublic [32]byte
-	copy(serverPublic[:], serverKeyData[:32])
-
-	// Compute shared secret
-	shared, err := curve25519.X25519(clientPrivate[:], serverPublic[:])
-	if err != nil {
-		return fmt.Errorf("x25519: %w", err)
-	}
-
-	// Derive session encryption key
-	verifyKey := hkdfSHA512(shared, []byte("Pair-Verify-Encrypt-Salt"), []byte("Pair-Verify-Encrypt-Info"), 32)
-
-	// The receiver must prove it is the one this machine paired with: V2's
-	// encrypted part names it and carries its signature over
-	// serverX25519 || identifier || clientX25519, made with the long-term key
-	// recorded at pair-setup. This used to be decrypted only when present, and
-	// its contents discarded -- so any device answering at the receiver's
-	// address, with any X25519 key, was accepted.
-	authenticated := false
-	switch {
-	case c.receiver.valid():
-		if err := verifyPairVerifyM2(c.receiver, verifyKey, serverEncrypted, serverPublic[:], clientPublic[:]); err != nil {
-			return err
-		}
-		authenticated = true
-	case c.transientSetup:
-		// Transient pairing just happened on this connection. It uses a
-		// published PIN and establishes no long-term identity, so there is
-		// nothing to verify against; it stays as it was.
-		if len(serverEncrypted) > 0 {
-			aead, err := chacha20poly1305.New(verifyKey)
-			if err != nil {
-				return fmt.Errorf("chacha20: %w", err)
-			}
-			nonce := make([]byte, 12)
-			copy(nonce[4:], "PV-Msg02")
-			if _, err := aead.Open(nil, nonce, serverEncrypted, nil); err != nil {
-				return fmt.Errorf("decrypt V2: %w", err)
-			}
-		}
-	default:
-		return fmt.Errorf("%w: no saved receiver identity to verify against; pair again", ErrReceiverNotAuthenticated)
-	}
-
-	// V3: Send our encrypted proof
-	// HAP spec: sign(clientX25519Public || pairingID || serverX25519Public)
-	clientIDBytes := []byte(c.PairingID)
-	sigInput := bytes.Join([][]byte{clientPublic[:], clientIDBytes, serverPublic[:]}, nil)
-	signature := ed25519.Sign(c.PairKeys.Ed25519Private, sigInput)
-	dbg("[PAIR-VERIFY] V3: sig input = clientPub(%d) || pairingID(%d) || serverPub(%d) = %d bytes",
-		len(clientPublic), len(clientIDBytes), len(serverPublic), len(sigInput))
-
-	subTLV := tlv8EncodeOrdered([]tlv8Item{
-		{Tag: tlvIdentifier, Value: clientIDBytes},
-		{Tag: tlvSignature, Value: signature},
-	})
-
-	aead, err := chacha20poly1305.New(verifyKey)
-	if err != nil {
-		return fmt.Errorf("chacha20: %w", err)
-	}
-	nonce := make([]byte, 12)
-	copy(nonce[4:], "PV-Msg03")
-	encrypted := aead.Seal(nil, nonce, subTLV, nil)
-
-	v3 := tlv8EncodeOrdered([]tlv8Item{
-		{Tag: tlvState, Value: []byte{0x03}},
-		{Tag: tlvEncryptedData, Value: encrypted},
-	})
-	dbg("[PAIR-VERIFY] V3: sending encrypted proof")
-	v4Bytes, err := c.httpRequest("POST", "/pair-verify", "application/octet-stream", v3, verifyHeaders)
-	if err != nil {
-		return fmt.Errorf("V3: %w", err)
-	}
-	// Check V4 response for TLV errors
-	if len(v4Bytes) > 0 {
-		v4 := tlv8Decode(v4Bytes)
-		if err := pairingResponseError("pair-verify V4", v4); err != nil {
-			return err
-		}
-		if state, ok := v4[tlvState]; authenticated && (!ok || len(state) != 1 || state[0] != 0x04) {
-			return fmt.Errorf("%w: pair-verify V4 is not a completed M4", ErrReceiverNotAuthenticated)
-		}
-		dbg("[PAIR-VERIFY] V4: response %d bytes, no error", len(v4Bytes))
-	} else if authenticated {
-		// M4 is the receiver's confirmation that it accepted this
-		// controller. A paired receiver sends it; an empty reply is not one.
-		return fmt.Errorf("%w: pair-verify V4 was empty", ErrReceiverNotAuthenticated)
-	} else {
-		dbg("[PAIR-VERIFY] V4: empty response (OK)")
 	}
 
 	// After pair-verify, the AirPlay control channel is encrypted using HAP framing.
@@ -989,6 +874,139 @@ func (c *AirPlayClient) hapPairVerify(ctx context.Context) error {
 	dbg("[PAIR-VERIFY] encryption ENABLED (HAP framing, nonces at 0)")
 
 	return nil
+}
+
+func hapVerify(ctx context.Context, pairingID string, privateKey ed25519.PrivateKey, receiver *ReceiverIdentity, transient bool, exchange func(byte, []byte) ([]byte, error)) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Generate ephemeral X25519 key pair
+	var clientPrivate, clientPublic [32]byte
+	if _, err := rand.Read(clientPrivate[:]); err != nil {
+		return nil, fmt.Errorf("generate X25519 private key: %w", err)
+	}
+	curve25519.ScalarBaseMult(&clientPublic, &clientPrivate)
+
+	// V1: Send our ephemeral X25519 public key only.
+	// The Ed25519 long-term key was already exchanged during pair-setup M5.
+	v1 := tlv8EncodeOrdered([]tlv8Item{
+		{Tag: tlvState, Value: []byte{0x01}},
+		{Tag: tlvPublicKey, Value: clientPublic[:]},
+	})
+	dbg("[PAIR-VERIFY] V1: sending %d-byte X25519 public key", len(clientPublic[:]))
+	v2Bytes, err := exchange(1, v1)
+	if err != nil {
+		return nil, fmt.Errorf("V1: %w", err)
+	}
+
+	v2 := tlv8Decode(v2Bytes)
+	if err := pairingResponseError("pair-verify V2", v2); err != nil {
+		return nil, err
+	}
+
+	serverKeyData := v2[tlvPublicKey]
+	serverEncrypted := v2[tlvEncryptedData]
+	dbg("[PAIR-VERIFY] V2: server pubkey=%d bytes, encrypted=%d bytes", len(serverKeyData), len(serverEncrypted))
+
+	if len(serverKeyData) < 32 {
+		return nil, fmt.Errorf("V2: server public key too short")
+	}
+
+	// Extract server's X25519 public key
+	var serverPublic [32]byte
+	copy(serverPublic[:], serverKeyData[:32])
+
+	// Compute shared secret
+	shared, err := curve25519.X25519(clientPrivate[:], serverPublic[:])
+	if err != nil {
+		return nil, fmt.Errorf("x25519: %w", err)
+	}
+
+	// Derive session encryption key
+	verifyKey := hkdfSHA512(shared, []byte("Pair-Verify-Encrypt-Salt"), []byte("Pair-Verify-Encrypt-Info"), 32)
+
+	// The receiver must prove it is the one this machine paired with: V2's
+	// encrypted part names it and carries its signature over
+	// serverX25519 || identifier || clientX25519, made with the long-term key
+	// recorded at pair-setup. This used to be decrypted only when present, and
+	// its contents discarded -- so any device answering at the receiver's
+	// address, with any X25519 key, was accepted.
+	authenticated := false
+	switch {
+	case receiver.valid():
+		if err := verifyPairVerifyM2(receiver, verifyKey, serverEncrypted, serverPublic[:], clientPublic[:]); err != nil {
+			return nil, err
+		}
+		authenticated = true
+	case transient:
+		// Transient pairing just happened on this connection. It uses a
+		// published PIN and establishes no long-term identity, so there is
+		// nothing to verify against; it stays as it was.
+		if len(serverEncrypted) > 0 {
+			aead, err := chacha20poly1305.New(verifyKey)
+			if err != nil {
+				return nil, fmt.Errorf("chacha20: %w", err)
+			}
+			nonce := make([]byte, 12)
+			copy(nonce[4:], "PV-Msg02")
+			if _, err := aead.Open(nil, nonce, serverEncrypted, nil); err != nil {
+				return nil, fmt.Errorf("decrypt V2: %w", err)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("%w: no saved receiver identity to verify against; pair again", ErrReceiverNotAuthenticated)
+	}
+
+	// V3: Send our encrypted proof
+	// HAP spec: sign(clientX25519Public || pairingID || serverX25519Public)
+	clientIDBytes := []byte(pairingID)
+	sigInput := bytes.Join([][]byte{clientPublic[:], clientIDBytes, serverPublic[:]}, nil)
+	signature := ed25519.Sign(privateKey, sigInput)
+	dbg("[PAIR-VERIFY] V3: sig input = clientPub(%d) || pairingID(%d) || serverPub(%d) = %d bytes",
+		len(clientPublic), len(clientIDBytes), len(serverPublic), len(sigInput))
+
+	subTLV := tlv8EncodeOrdered([]tlv8Item{
+		{Tag: tlvIdentifier, Value: clientIDBytes},
+		{Tag: tlvSignature, Value: signature},
+	})
+
+	aead, err := chacha20poly1305.New(verifyKey)
+	if err != nil {
+		return nil, fmt.Errorf("chacha20: %w", err)
+	}
+	nonce := make([]byte, 12)
+	copy(nonce[4:], "PV-Msg03")
+	encrypted := aead.Seal(nil, nonce, subTLV, nil)
+
+	v3 := tlv8EncodeOrdered([]tlv8Item{
+		{Tag: tlvState, Value: []byte{0x03}},
+		{Tag: tlvEncryptedData, Value: encrypted},
+	})
+	dbg("[PAIR-VERIFY] V3: sending encrypted proof")
+	v4Bytes, err := exchange(3, v3)
+	if err != nil {
+		return nil, fmt.Errorf("V3: %w", err)
+	}
+	// Check V4 response for TLV errors
+	if len(v4Bytes) > 0 {
+		v4 := tlv8Decode(v4Bytes)
+		if err := pairingResponseError("pair-verify V4", v4); err != nil {
+			return nil, err
+		}
+		if state, ok := v4[tlvState]; authenticated && (!ok || len(state) != 1 || state[0] != 0x04) {
+			return nil, fmt.Errorf("%w: pair-verify V4 is not a completed M4", ErrReceiverNotAuthenticated)
+		}
+		dbg("[PAIR-VERIFY] V4: response %d bytes, no error", len(v4Bytes))
+	} else if authenticated {
+		// M4 is the receiver's confirmation that it accepted this
+		// controller. A paired receiver sends it; an empty reply is not one.
+		return nil, fmt.Errorf("%w: pair-verify V4 was empty", ErrReceiverNotAuthenticated)
+	} else {
+		dbg("[PAIR-VERIFY] V4: empty response (OK)")
+	}
+
+	return shared, nil
 }
 
 func (c *AirPlayClient) enableHAPControlEncryption(secret []byte) error {
