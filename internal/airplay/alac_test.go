@@ -146,12 +146,70 @@ func TestALACCompressedEncoding(t *testing.T) {
 
 func TestALACCompressedEncodingAllocatesNoPerFrameMemory(t *testing.T) {
 	pcm := testALACPCM()
+	pcm24 := testALAC24BitPCM(pcm)
 	out := make([]byte, 4096)
 	encoder := &alacEncoder{}
 	if allocations := testing.AllocsPerRun(100, func() {
 		encoder.Encode(out, pcm)
 	}); allocations != 0 {
 		t.Fatalf("ALAC frame encoding allocated %.1f objects, want 0", allocations)
+	}
+	if allocations := testing.AllocsPerRun(100, func() {
+		encoder.Encode24(out, pcm24)
+	}); allocations != 0 {
+		t.Fatalf("24-bit ALAC frame encoding allocated %.1f objects, want 0", allocations)
+	}
+}
+
+func testALAC24BitPCM(highBytes []byte) []byte {
+	pcm := make([]byte, len(highBytes)/2*3)
+	for sample := 0; sample < len(pcm)/3; sample++ {
+		// Give both channels independent, nonzero low bytes. A comparison
+		// after decoding catches rounding and stereo-decorrelation mistakes.
+		pcm[sample*3] = byte(sample*67 + sample/17 + 3)
+		copy(pcm[sample*3+1:sample*3+3], highBytes[sample*2:sample*2+2])
+	}
+	return pcm
+}
+
+func TestALAC24BitCompressionPreservesEverySample(t *testing.T) {
+	var encoder alacEncoder
+	out := make([]byte, 4096)
+	verbatim := make([]byte, 4096)
+	var frames [][]byte
+	var expected []byte
+	for _, pattern := range []struct {
+		name string
+		pcm  []byte
+	}{
+		{"music", testALAC24BitPCM(testALACPCM())},
+		{"transient", testALAC24BitPCM(testALACTransientPCM())},
+		{"silence", make([]byte, 352*2*3)},
+		{"noise", testALAC24BitPCM(testALACNoisePCM())},
+	} {
+		length := encoder.Encode24(out, pattern.pcm)
+		rawLength := encodeALACVerbatim(verbatim, pattern.pcm, 352, 2, 24)
+		if length > rawLength || ((pattern.name == "music" || pattern.name == "silence") && length >= rawLength*3/4) {
+			t.Fatalf("%s encoded in %d bytes, verbatim %d", pattern.name, length, rawLength)
+		}
+		t.Logf("%s fixture uses %d bytes, compared with %d verbatim", pattern.name, length, rawLength)
+		frames = append(frames, append([]byte(nil), out[:length]...))
+		expected = append(expected, pattern.pcm...)
+	}
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is unavailable for independent ALAC decode")
+	}
+	caf := filepath.Join(t.TempDir(), "24bit.caf")
+	if err := os.WriteFile(caf, multiFrameALACCAFForFormat(frames, 48000, 24), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := exec.Command(ffmpeg, "-v", "error", "-i", caf, "-f", "s24le", "-").Output()
+	if err != nil {
+		t.Fatalf("ffmpeg rejected 24-bit ALAC: %v", err)
+	}
+	if !bytes.Equal(decoded, expected) {
+		t.Fatalf("decoded 24-bit PCM differs from input, got %d bytes, want %d", len(decoded), len(expected))
 	}
 }
 

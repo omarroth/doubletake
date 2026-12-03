@@ -5,8 +5,9 @@ import (
 	"math/bits"
 )
 
-// The screen-audio transport carries one explicitly sized 352-sample ALAC
-// frame per RTP packet. This encoder covers that fixed 16-bit stereo shape.
+// The realtime and buffered audio transports carry 352-sample stereo ALAC
+// frames. For 24-bit PCM, ALAC can carry the low byte separately and use the
+// same 17-bit predictor and stereo decorrelation as it does for 16-bit PCM.
 const (
 	alacScreenFrameSamples = 352
 	alacStereoChannels     = 2
@@ -36,10 +37,20 @@ type alacEncoder struct {
 	residual  [alacStereoChannels][alacScreenFrameSamples]int32
 	candidate [alacScreenFrameSamples]int32
 	alternate [4096]byte
+	lowBytes  [alacStereoChannels * alacScreenFrameSamples]byte
 }
 
 func (e *alacEncoder) Encode(out, pcm []byte) int {
-	const pcmBytes = alacScreenFrameSamples * alacStereoChannels * (alacSampleBits / 8)
+	return e.encode(out, pcm, 0)
+}
+
+func (e *alacEncoder) Encode24(out, pcm []byte) int {
+	return e.encode(out, pcm, 1)
+}
+
+func (e *alacEncoder) encode(out, pcm []byte, shiftedBytes int) int {
+	sampleBytes := 2 + shiftedBytes
+	pcmBytes := alacScreenFrameSamples * alacStereoChannels * sampleBytes
 	if len(pcm) != pcmBytes {
 		panic("ALAC encoder received a non-352-sample stereo PCM frame")
 	}
@@ -47,15 +58,22 @@ func (e *alacEncoder) Encode(out, pcm []byte) int {
 		panic("ALAC encoder output buffer is too small")
 	}
 
+	var lowBytes []byte
+	if shiftedBytes != 0 {
+		lowBytes = e.lowBytes[:]
+		for index := range lowBytes {
+			lowBytes[index] = pcm[index*sampleBytes]
+		}
+	}
 	for sample := 0; sample < alacScreenFrameSamples; sample++ {
-		offset := sample * alacStereoChannels * 2
+		offset := sample*alacStereoChannels*sampleBytes + shiftedBytes
 		e.pcm[0][sample] = int32(int16(binary.LittleEndian.Uint16(pcm[offset:])))
-		e.pcm[1][sample] = int32(int16(binary.LittleEndian.Uint16(pcm[offset+2:])))
+		e.pcm[1][sample] = int32(int16(binary.LittleEndian.Uint16(pcm[offset+sampleBytes:])))
 	}
 
-	encodedBytes := e.encodeStereoMode(out, 0)
+	encodedBytes := e.encodeStereoMode(out, 0, lowBytes)
 	for weight := int32(1); weight <= 1<<alacStereoShift; weight++ {
-		candidateBytes := e.encodeStereoMode(e.alternate[:], weight)
+		candidateBytes := e.encodeStereoMode(e.alternate[:], weight, lowBytes)
 		if candidateBytes < encodedBytes {
 			copy(out, e.alternate[:candidateBytes])
 			encodedBytes = candidateBytes
@@ -64,15 +82,15 @@ func (e *alacEncoder) Encode(out, pcm []byte) int {
 
 	// Noise can cost more than ALAC's verbatim element. Keep the smaller valid
 	// representation while ordinary audio uses the compressed form.
-	const verbatimBytes = (3 + 4 + 12 + 4 + 32 +
-		alacScreenFrameSamples*alacStereoChannels*alacSampleBits + 3 + 7) / 8
+	const verbatimOverhead = (3 + 4 + 12 + 4 + 32 + 3 + 7) / 8
+	verbatimBytes := pcmBytes + verbatimOverhead
 	if encodedBytes >= verbatimBytes {
-		return encodeALACVerbatim(out, pcm, alacScreenFrameSamples, alacStereoChannels, alacSampleBits)
+		return encodeALACVerbatim(out, pcm, alacScreenFrameSamples, alacStereoChannels, sampleBytes*8)
 	}
 	return encodedBytes
 }
 
-func (e *alacEncoder) encodeStereoMode(out []byte, weight int32) int {
+func (e *alacEncoder) encodeStereoMode(out []byte, weight int32, lowBytes []byte) int {
 	for sample := 0; sample < alacScreenFrameSamples; sample++ {
 		left := e.pcm[0][sample]
 		right := e.pcm[1][sample]
@@ -97,12 +115,19 @@ func (e *alacEncoder) encodeStereoMode(out []byte, weight int32) int {
 	writer.write(1, 3) // TYPE_CPE
 	writer.write(0, 4) // elementInstanceTag
 	writer.write(0, 12)
-	writer.write(8, 4) // explicit sample count, no shifted bytes, compressed
+	header := uint32(8) // Explicit sample count, compressed.
+	if len(lowBytes) > 0 {
+		header |= 2 // One shifted byte per channel sample.
+	}
+	writer.write(header, 4)
 	writer.write(alacScreenFrameSamples, 32)
 	writer.write(alacStereoShift, 8)
 	writer.write(uint32(uint8(int8(weight))), 8)
 	writeALACPredictorHeader(&writer, predictorOrders[0])
 	writeALACPredictorHeader(&writer, predictorOrders[1])
+	for _, low := range lowBytes {
+		writer.write(uint32(low), 8)
+	}
 	writeALACEntropyBlock(&writer, e.residual[0][:], alacCodedChannelBits)
 	writeALACEntropyBlock(&writer, e.residual[1][:], alacCodedChannelBits)
 	writer.write(7, 3) // TYPE_END

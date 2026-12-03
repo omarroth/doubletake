@@ -254,7 +254,7 @@ func (b *bufferedAudioStream) play(ctx context.Context, source io.Reader, timeli
 		if b.format.bitDepth == 16 {
 			n = alac.Encode(encoded, pcm)
 		} else {
-			n = encodeALACVerbatim(encoded, pcm, alacScreenFrameSamples, audioChannels, b.format.bitDepth)
+			n = alac.Encode24(encoded, pcm)
 		}
 		if err := b.sendFrame(encoded[:n]); err != nil {
 			if ctx.Err() != nil {
