@@ -581,20 +581,19 @@ func (c *AirPlayClient) reconnectMirrorControl(ctx context.Context) (err error) 
 	c.encWriteNonce, c.encReadNonce = 0, 0
 	c.streamKey, c.streamIV = nil, nil
 	c.fpKey, c.fpIV, c.FpEkey, c.fpM3, c.fpAesKey = nil, nil, nil, nil, nil
-	c.authChallenge = nil
 	c.transientSetup = false
-	if err = c.Connect(ctx); err != nil {
+	info, err := c.reopenMirrorControl(ctx)
+	if err != nil {
 		return err
 	}
+	conn := c.conn
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	defer func() {
 		if err != nil {
 			_ = c.Close()
 		}
 	}()
-	info, err := c.GetInfo()
-	if err != nil {
-		return fmt.Errorf("refresh receiver info: %w", err)
-	}
 	if !strings.EqualFold(previousID, info.DeviceID) {
 		return fmt.Errorf("%w: receiver changed device ID from %q to %q during timing fallback",
 			ErrReceiverNotAuthenticated, previousID, info.DeviceID)
@@ -613,6 +612,61 @@ func (c *AirPlayClient) reconnectMirrorControl(ctx context.Context) (err error) 
 		}
 	}
 	return nil
+}
+
+// A receiver can briefly refuse or reset the replacement connection while
+// releasing its previous session. Retry only transport failures before pairing.
+func (c *AirPlayClient) reopenMirrorControl(ctx context.Context) (*ReceiverInfo, error) {
+	var lastErr error
+	for _, delay := range [...]time.Duration{0, 250 * time.Millisecond, 750 * time.Millisecond} {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		info, err := c.reopenMirrorControlAttempt(attempt)
+		cancel()
+		if err == nil {
+			return info, nil
+		}
+		var networkErr *net.OpError
+		if !errors.As(err, &networkErr) && !errors.Is(err, io.EOF) &&
+			!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		dbg("[SETUP] replacement control connection unavailable: %v", err)
+		lastErr = err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, lastErr
+}
+
+func (c *AirPlayClient) reopenMirrorControlAttempt(ctx context.Context) (*ReceiverInfo, error) {
+	c.authChallenge = nil
+	if err := c.Connect(ctx); err != nil {
+		return nil, err
+	}
+	conn := c.conn
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	info, err := c.GetInfo()
+	if !stop() {
+		err = ctx.Err()
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("refresh receiver info: %w", err)
+	}
+	return info, nil
 }
 
 // ClearSessionID clears the session ID so requests don't include X-Apple-Session-ID.
@@ -1445,6 +1499,7 @@ func (c *AirPlayClient) readDecryptedBytes(n int) ([]byte, error) {
 
 // StreamConfig holds the configuration for a mirroring session.
 type StreamConfig struct {
+	MirrorNTP              bool // start a mirroring session with NTP instead of negotiating PTP
 	FPS                    int
 	TargetWidth            int // zero with TargetHeight selects the receiver's highest usable canvas
 	TargetHeight           int

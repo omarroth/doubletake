@@ -105,6 +105,10 @@ telemetry during the session, using the weakest path when receivers share an
 encoder. A
 nonzero value disables runtime adjustment (default: 0)
 .TP
+.B \-mirror-timing \fIauto|ntp\fR
+Select timing automatically (default) or start screen mirroring with NTP.
+Applies to direct and daemon mirroring sessions.
+.TP
 .B \-target-latency-ms \fIMS\fR
 Override both audio and video playout latency in milliseconds. Zero selects the
 automatic AirPlay policy with separate screen and audio defaults (default: 0).

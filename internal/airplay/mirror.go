@@ -652,7 +652,7 @@ func (c *AirPlayClient) closeUnsafeMirrorControlConnection() {
 // the live protocol exchange rather than a receiver model or software version.
 func (c *AirPlayClient) setupMirrorSession(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool) (*MirrorSession, error) {
 	timingOverride := ""
-	if c.ntpFallback {
+	if cfg.MirrorNTP || c.ntpFallback {
 		timingOverride = timingProtocolNTP
 	}
 	session, err := c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingOverride)

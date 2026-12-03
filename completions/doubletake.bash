@@ -22,6 +22,7 @@ _doubletake_complete_value()
     case $option in
         hwaccel) _doubletake_complete_words 'auto nvenc vaapi v4l2 openh264 none' ;;
         video-codec) _doubletake_complete_words 'auto h264 hevc' ;;
+        mirror-timing) _doubletake_complete_words 'auto ntp' ;;
         audio-source) _doubletake_complete_words 'output monitor' ;;
         cred-backend) _doubletake_complete_words 'file keyring' ;;
         resolution|s) _doubletake_complete_words 'max 1280x720 1920x1080 2560x1440 3840x2160' ;;
@@ -65,6 +66,7 @@ _doubletake()
             -audio-source|--audio-source|-bitrate|--bitrate|-code|--code|\
             -cred-backend|--cred-backend|-creds|--creds|-device-id|--device-id|\
             -fps|--fps|-hwaccel|--hwaccel|-port|--port|-port-range|--port-range|\
+            -mirror-timing|--mirror-timing|\
             -resolution|--resolution|-s|--s|-socket|--socket|-target|--target|\
             -target-latency-ms|--target-latency-ms|-video-codec|--video-codec|\
             -video-source|--video-source|-x11-window-id|--x11-window-id|-x11-window-name|--x11-window-name)
@@ -86,7 +88,7 @@ _doubletake()
 
     _doubletake_complete_flags \
         -audio-source -bitrate -code -cred-backend -creds -daemonize -debug \
-        -device-id -fps -h -help -hwaccel -no-audio -no-video -no-cursor -pair -port \
+        -device-id -fps -h -help -hwaccel -mirror-timing -no-audio -no-video -no-cursor -pair -port \
         -port-range -resolution -s -socket -target -target-latency-ms -test \
         -version -video-codec -video-source -x11-window-id -x11-window-name
 }

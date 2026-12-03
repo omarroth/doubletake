@@ -1,6 +1,7 @@
 package airplay
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -14,30 +15,36 @@ func TestReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T) {
 	// Transient pairing must be redone on the new connection; a PIN pairing
 	// is re-verified with the long-term keys it already holds.
 	for _, test := range []struct {
-		name     string
-		auth     ReceiverAuthMode
-		code     string
-		profile  ReceiverProfile
-		fairPlay bool
+		name           string
+		auth           ReceiverAuthMode
+		code           string
+		profile        ReceiverProfile
+		fairPlay       bool
+		resetReconnect bool
 	}{
 		{name: "transient pairing", auth: ReceiverAuthNone, profile: ReceiverProfileLG},
 		{name: "PIN pairing", auth: ReceiverAuthPIN, code: "1234", profile: ReceiverProfileLG},
 		{name: "FairPlay transient pairing", auth: ReceiverAuthNone, profile: ReceiverProfileModern, fairPlay: true},
 		{name: "FairPlay PIN pairing", auth: ReceiverAuthPIN, code: "1234", profile: ReceiverProfileModern, fairPlay: true},
+		{name: "reset during replacement info", auth: ReceiverAuthPIN, code: "1234", profile: ReceiverProfileLG, resetReconnect: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			testReceiverWithoutPTPTimelineFallsBackToNTP(t, test.auth, test.code, test.profile, test.fairPlay)
+			testReceiverWithoutPTPTimelineFallsBackToNTP(t, test.auth, test.code, test.profile, test.fairPlay, test.resetReconnect)
 		})
 	}
 }
 
-func testReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T, auth ReceiverAuthMode, code string, profile ReceiverProfile, fairPlay bool) {
+func testReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T, auth ReceiverAuthMode, code string, profile ReceiverProfile, fairPlay, resetReconnect bool) {
 	server, client, ctx := newReceiverServerTestPair(t, ReceiverConfig{
 		Profile:              profile,
 		Auth:                 auth,
 		Code:                 code,
 		OmitPTPClockIdentity: true,
 		AcceptNTPFallback:    true,
+	}, func(server *ReceiverServer) {
+		if resetReconnect {
+			server.listener = &resetReplacementListener{Listener: server.listener}
+		}
 	})
 	if auth == ReceiverAuthPIN {
 		// Reusing a client for code pairing must clear its transient history.
@@ -71,14 +78,104 @@ func testReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T, auth ReceiverAut
 	stats = server.Stats()
 	// The PTP attempt is torn down on the first connection; NTP runs on a
 	// second, re-verified one.
-	if stats.Connections != 2 || stats.TeardownRequests != 2 || stats.RecordRequests != 1 {
-		t.Fatalf("control stats = %+v, want 2 connections, 2 TEARDOWNs, 1 RECORD", stats)
+	wantConnections := uint64(2)
+	if resetReconnect {
+		wantConnections++
+	}
+	if stats.Connections != wantConnections || stats.TeardownRequests != 2 || stats.RecordRequests != 1 {
+		t.Fatalf("control stats = %+v, want %d connections, 2 TEARDOWNs, 1 RECORD", stats, wantConnections)
 	}
 	if fairPlay && stats.FairPlayRequests != 4 {
 		t.Fatalf("FairPlay requests = %d, want two complete handshakes", stats.FairPlayRequests)
 	}
 	if stats.VideoConnections != 1 || stats.TimingProbes == 0 || stats.TimingReplies == 0 {
 		t.Fatalf("media stats = %+v, want one video stream timed over NTP", stats)
+	}
+}
+
+type resetReplacementListener struct {
+	net.Listener
+	accepted int
+}
+
+func (l *resetReplacementListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.accepted++
+	if l.accepted == 2 {
+		return &resetOnInfoResponse{TCPConn: conn.(*net.TCPConn)}, nil
+	}
+	return conn, nil
+}
+
+type resetOnInfoResponse struct {
+	*net.TCPConn
+}
+
+func (c *resetOnInfoResponse) Write([]byte) (int, error) {
+	// Reset only the socket that received the first replacement GET /info.
+	_ = c.SetLinger(0)
+	_ = c.Close()
+	return 0, net.ErrClosed
+}
+
+func TestMirrorReconnectCancelsStalledInfo(t *testing.T) {
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	_ = listener.SetDeadline(time.Now().Add(2 * time.Second))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	client := NewAirPlayClient("127.0.0.1", listener.Addr().(*net.TCPAddr).Port)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.reopenMirrorControl(ctx)
+		done <- err
+	}()
+
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	request, err := readReceiverRequest(bufio.NewReader(conn))
+	if err != nil || request.method != "GET" || request.uri != "/info" {
+		t.Fatalf("read replacement /info request: %s %s, %v", request.method, request.uri, err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancel reconnect: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("reconnect did not cancel during /info")
+	}
+}
+
+func TestMirrorNTPOverrideStartsWithNTP(t *testing.T) {
+	server, client, ctx := newReceiverServerTestPair(t, ReceiverConfig{
+		Profile: ReceiverProfileLG, OmitPTPClockIdentity: true, AcceptNTPFallback: true,
+	})
+	if err := client.Pair(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorNTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if session.timingProtocol != timingProtocolNTP || session.mediaClock != nil {
+		t.Fatalf("clock = %q (%t), want NTP", session.timingProtocol, session.mediaClock != nil)
+	}
+	if stats := server.Stats(); stats.Connections != 1 || stats.TeardownRequests != 0 {
+		t.Fatalf("NTP override retried SETUP: %+v", stats)
 	}
 }
 

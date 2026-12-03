@@ -186,6 +186,7 @@ Common options:
 | `-no-audio` | Disable audio |
 | `-no-video` | Stream audio only to a receiver with a supported audio endpoint |
 | `-target-latency-ms MS` | Override the audio/video playout budget |
+| `-mirror-timing auto\|ntp` | Select timing automatically (default) or start screen mirroring with NTP |
 | `-debug` | Enable diagnostic logging |
 
 Use `doubletake -help` or `man doubletake` for all options, and

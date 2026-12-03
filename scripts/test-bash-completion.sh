@@ -55,6 +55,8 @@ expect nvenc
 complete_line _doubletake 'doubletake --video-codec=h' doubletake --video-codec = h
 expect h264
 expect hevc
+complete_line _doubletake 'doubletake -mirror-timing n' doubletake -mirror-timing n
+expect ntp
 complete_line _doubletake 'doubletake -audio-source m' doubletake -audio-source m
 expect monitor
 complete_line _doubletake 'doubletake --audio-source=o' doubletake --audio-source = o
