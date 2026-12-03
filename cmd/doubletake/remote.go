@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"unicode"
 
 	"doubletake/internal/airplay"
 
@@ -27,7 +28,7 @@ func runRemote(args []string) int {
 		fmt.Fprintln(flags.Output(), "Usage: doubletake remote -target HOST [flags] [COMMAND]")
 		fmt.Fprintln(flags.Output(), "Commands: pair, play, pause, play-pause, volume-up, volume-down")
 		fmt.Fprintln(flags.Output(), "Navigation: up, down, left, right, select, back, home")
-		fmt.Fprintln(flags.Output(), "Companion: pair-companion, wake, sleep, power-status, swipe DIRECTION, tap, type TEXT")
+		fmt.Fprintln(flags.Output(), "Companion: pair-companion, wake, sleep, power-status, swipe DIRECTION, tap, type TEXT, apps, launch BUNDLE_ID_OR_URL")
 		fmt.Fprintln(flags.Output(), "Leave COMMAND out to use the keyboard remote.")
 		flags.PrintDefaults()
 	}
@@ -44,9 +45,9 @@ func runRemote(args []string) int {
 		wantArgs = 0
 	case "pair", airplay.RemotePlay, airplay.RemotePause, airplay.RemotePlayPause, airplay.RemoteVolumeUp, airplay.RemoteVolumeDown,
 		airplay.RemoteUp, airplay.RemoteDown, airplay.RemoteLeft, airplay.RemoteRight, airplay.RemoteSelect, airplay.RemoteBack, airplay.RemoteHome:
-	case "pair-companion", "wake", "sleep", "power-status", "tap":
+	case "pair-companion", "wake", "sleep", "power-status", "tap", "apps":
 		companion = true
-	case "swipe", "type":
+	case "swipe", "type", "launch":
 		companion, wantArgs = true, 2
 	default:
 		fmt.Fprintf(os.Stderr, "doubletake remote: unknown command %q\n", action)
@@ -65,8 +66,8 @@ func runRemote(args []string) int {
 		fmt.Fprintln(os.Stderr, "doubletake remote: swipe expects up, down, left, or right")
 		return 2
 	}
-	if action == "type" && arg == "" {
-		fmt.Fprintln(os.Stderr, "doubletake remote: specify text to type")
+	if (action == "type" || action == "launch") && arg == "" {
+		fmt.Fprintf(os.Stderr, "doubletake remote: %s requires an argument\n", action)
 		return 2
 	}
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
@@ -136,6 +137,23 @@ func controlCompanion(ctx context.Context, target airplay.CompanionTarget, store
 		return remote.Tap(ctx)
 	case "type":
 		return remote.TypeText(ctx, arg)
+	case "apps":
+		apps, err := remote.Apps(ctx)
+		if err != nil {
+			return err
+		}
+		sanitize := func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}
+		for _, app := range apps {
+			fmt.Printf("%s\t%s\n", strings.Map(sanitize, app.BundleID), strings.Map(sanitize, app.Name))
+		}
+		return nil
+	case "launch":
+		return remote.Launch(ctx, arg)
 	}
 	return fmt.Errorf("unknown Companion command %q", action)
 }

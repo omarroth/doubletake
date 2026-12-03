@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"sort"
 	"time"
 
 	"howett.net/plist"
@@ -20,6 +22,44 @@ const (
 	companionTouchEnd   = 4
 	companionTouchClick = 5
 )
+
+type AppleTVApp struct {
+	BundleID string
+	Name     string
+}
+
+// Apps returns the applications the Apple TV exposes to its remote clients.
+func (c *AppleTVCompanion) Apps(ctx context.Context) ([]AppleTVApp, error) {
+	content, err := c.request(ctx, "FetchLaunchableApplicationsEvent", companionMap{})
+	if err != nil {
+		return nil, err
+	}
+	if content == nil {
+		return nil, errors.New("Apple TV did not return an application list")
+	}
+	apps := make([]AppleTVApp, 0, len(content))
+	for bundleID, item := range content {
+		if name, ok := item.(string); bundleID != "" && ok {
+			apps = append(apps, AppleTVApp{BundleID: bundleID, Name: name})
+		}
+	}
+	sort.Slice(apps, func(i, j int) bool { return apps[i].BundleID < apps[j].BundleID })
+	return apps, nil
+}
+
+// Launch opens an application by bundle identifier or a link resolved by tvOS.
+func (c *AppleTVCompanion) Launch(ctx context.Context, target string) error {
+	link, err := url.Parse(target)
+	if err != nil || target == "" {
+		return errors.New("specify an app bundle identifier or absolute URL")
+	}
+	field := "_bundleID"
+	if link.IsAbs() {
+		field = "_urlS"
+	}
+	_, err = c.request(ctx, "_launchApp", companionMap{field: target})
+	return err
+}
 
 // SetPower sends the dedicated wake or sleep command. Acknowledgment means
 // the command was accepted, and the state can subsequently be queried.

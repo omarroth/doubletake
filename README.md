@@ -247,6 +247,7 @@ doubletake remote -target apple-tv.local swipe left
 ```
 
 Companion also supports `sleep`, `power-status`, `tap`, and `type "text"`.
+Use `apps` to list launchable apps, then `launch BUNDLE_ID` or `launch URL`.
 Use the same target for pairing and commands. Discovery uses mDNS unless you
 set `-companion-port`. Wake requires a reachable Companion service, and typing
 requires a focused text field.

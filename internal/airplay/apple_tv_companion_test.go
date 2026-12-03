@@ -77,6 +77,17 @@ func TestAppleTVCompanionRoundTrip(t *testing.T) {
 	if err := remote.TypeText(ctx, "Música"); err != nil {
 		t.Fatal(err)
 	}
+	apps, err := remote.Apps(ctx)
+	wantApps := []AppleTVApp{{BundleID: "com.apple.TV", Name: "TV"}, {BundleID: "com.example.player", Name: "Player"}}
+	if err != nil || !reflect.DeepEqual(apps, wantApps) {
+		t.Fatalf("apps = %+v, %v", apps, err)
+	}
+	if err := remote.Launch(ctx, "com.example.player"); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Launch(ctx, "player://library"); err != nil {
+		t.Fatal(err)
+	}
 	if err := remote.SetPower(ctx, false); err != nil {
 		t.Fatal(err)
 	}
@@ -186,6 +197,9 @@ func serveCompanionTestControls(wire *AppleTVCompanion) error {
 		command{"_tiStart", nil, companionMap{"_tiD": keyboard}},
 		command{"_tiC", companionMap{"_tiV": uint64(1)}, nil},
 		command{"_tiStop", nil, nil},
+		command{"FetchLaunchableApplicationsEvent", nil, companionMap{"com.example.player": "Player", "com.apple.TV": "TV"}},
+		command{"_launchApp", companionMap{"_bundleID": "com.example.player"}, nil},
+		command{"_launchApp", companionMap{"_urlS": "player://library"}, nil},
 		command{"_hidC", companionMap{"_hidC": uint64(12), "_hBtS": uint64(2)}, nil},
 		command{"_sessionStop", companionMap{"_srvT": "com.apple.tvremoteservices"}, nil},
 	)
