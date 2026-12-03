@@ -140,6 +140,10 @@ jobs:
           "bin/doubletake$suffix" -version
           "bin/doubletake$suffix" ctl -help
           "bin/doubletake$suffix" ctl -version
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            "bin/doubletake$suffix" tray -help
+            go test ./cmd/doubletake -run '^TestTray' -count=1
+          fi
       - name: Verify native capture plugin availability
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then
@@ -265,6 +269,9 @@ jobs:
           binary="bin/unpacked/doubletake$suffix"
           PATH="$runtime_path" "$binary" -help >/dev/null
           PATH="$runtime_path" "$binary" ctl -help >/dev/null
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            PATH="$runtime_path" "$binary" tray -help >/dev/null
+          fi
           reported=$(PATH="$runtime_path" "$binary" -version)
           grep -F "$VERSION" <<< "$reported"
           grep -F "$expected_commit" <<< "$reported"

@@ -281,6 +281,11 @@ The daemon shares capture and encoding where receiver formats allow it.
 Use `doubletake ctl -help` for all commands.
 Use `doubletake ctl volume TARGET` to read an active receiver's level or
 `doubletake ctl volume TARGET -18` to set it in dB.
+
+On Windows, run `doubletake.exe tray` to open the taskbar widget. Click its
+notification-area icon to connect by discovery or address, enter a PIN or
+password when requested, or disconnect a receiver. The widget starts the daemon
+when needed and stops it on quit if it started it.
 Mirroring sessions default to 250 ms of playout lead.
 
 HomePods and other compatible AirPlay speakers can stream audio without screen

@@ -478,6 +478,11 @@ func New(cfg Config) (*Daemon, error) {
 
 // Run starts the daemon control socket and blocks until ctx is cancelled.
 func (d *Daemon) Run(ctx context.Context) error {
+	return d.RunWithReady(ctx, nil)
+}
+
+// RunWithReady calls ready after the daemon owns its control socket.
+func (d *Daemon) RunWithReady(ctx context.Context, ready func()) error {
 	airplay.SetDebugMode(d.cfg.Debug)
 
 	// Acquire an advisory lock before removing a stale socket. Without this, a
@@ -515,6 +520,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.listener = ln
 	d.discoverCancel = discoverCancel
 	d.mu.Unlock()
+	if ready != nil {
+		ready()
+	}
 
 	log.Printf("[daemon] listening on %s", d.cfg.SocketPath)
 	go d.backgroundDiscover(discoverCtx)
