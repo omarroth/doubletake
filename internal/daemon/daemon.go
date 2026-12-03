@@ -117,26 +117,27 @@ type DeviceInfo struct {
 
 // Config holds daemon configuration.
 type Config struct {
-	SocketPath   string
-	CredFile     string
-	CredBackend  string
-	FPS          int
-	TargetWidth  int
-	TargetHeight int
-	Bitrate      int
-	PortMin      int // inclusive local UDP port bound; zero with PortMax means ephemeral
-	PortMax      int // inclusive local UDP port bound; zero with PortMin means ephemeral
-	HWAccel      string
-	VideoCodec   airplay.VideoCodec
-	MirrorNTP    bool
-	FPVersion    int
-	Debug        bool
-	TestMode     bool
-	NoAudio      bool
-	NoVideo      bool
-	AudioSource  airplay.AudioSource
-	ShowCursor   bool
-	Code         string // default pairing/Digest credential; request Pin overrides it
+	SocketPath    string
+	CredFile      string
+	CredBackend   string
+	FPS           int
+	TargetWidth   int
+	TargetHeight  int
+	Bitrate       int
+	PortMin       int // inclusive local UDP port bound; zero with PortMax means ephemeral
+	PortMax       int // inclusive local UDP port bound; zero with PortMin means ephemeral
+	HWAccel       string
+	VideoCodec    airplay.VideoCodec
+	MirrorNTP     bool
+	FPVersion     int
+	Debug         bool
+	TestMode      bool
+	NoAudio       bool
+	NoVideo       bool
+	AudioSource   airplay.AudioSource
+	ShowCursor    bool
+	WaylandSource airplay.WaylandSource
+	Code          string // default pairing/Digest credential; request Pin overrides it
 }
 
 func (d *Daemon) mirrorStreamConfig(mediaSource string) airplay.StreamConfig {
@@ -1748,12 +1749,13 @@ func (d *Daemon) prepareVideoCapture(ctx context.Context, restoreToken, deviceID
 		codec = codecs[0]
 	}
 	cfg := airplay.CaptureConfig{
-		FPS:          d.cfg.FPS,
-		Bitrate:      d.cfg.Bitrate,
-		HWAccel:      d.cfg.HWAccel,
-		VideoCodec:   codec,
-		ShowCursor:   d.cfg.ShowCursor,
-		RestoreToken: restoreToken,
+		FPS:           d.cfg.FPS,
+		Bitrate:       d.cfg.Bitrate,
+		HWAccel:       d.cfg.HWAccel,
+		VideoCodec:    codec,
+		ShowCursor:    d.cfg.ShowCursor,
+		RestoreToken:  restoreToken,
+		WaylandSource: d.cfg.WaylandSource,
 	}
 	if deviceID != "" {
 		cfg.SaveRestoreToken = func(token string) error {
@@ -1955,14 +1957,15 @@ func (d *Daemon) getOrStartCaptureGroup(entry *activeStream, restoreToken, devic
 	d.mu.Unlock()
 
 	capCfg := airplay.CaptureConfig{
-		FPS:          d.cfg.FPS,
-		Bitrate:      d.cfg.Bitrate,
-		HWAccel:      d.cfg.HWAccel,
-		VideoCodec:   codec,
-		MaxWidth:     key.maxWidth,
-		MaxHeight:    key.maxHeight,
-		ShowCursor:   d.cfg.ShowCursor,
-		RestoreToken: restoreToken,
+		FPS:           d.cfg.FPS,
+		Bitrate:       d.cfg.Bitrate,
+		HWAccel:       d.cfg.HWAccel,
+		VideoCodec:    codec,
+		MaxWidth:      key.maxWidth,
+		MaxHeight:     key.maxHeight,
+		ShowCursor:    d.cfg.ShowCursor,
+		RestoreToken:  restoreToken,
+		WaylandSource: d.cfg.WaylandSource,
 	}
 	if deviceID != "" {
 		capCfg.SaveRestoreToken = func(token string) error {

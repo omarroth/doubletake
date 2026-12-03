@@ -182,6 +182,7 @@ Common options:
 | `-bitrate KBPS` | Fixed bitrate; default `0` enables adaptation |
 | `-hwaccel METHOD` | `auto`, `nvenc`, `vaapi`, `v4l2`, `openh264`, or `none` |
 | `-video-codec CODEC` | `auto`, `h264`, or `hevc` |
+| `-wayland-source SOURCE` | Share a `monitor`, `window`, or `virtual` display through the Wayland portal |
 | `-audio-source SOURCE` | `monitor` (default) or selectable `output` |
 | `-no-audio` | Disable audio |
 | `-no-video` | Stream audio only to a receiver with a supported audio endpoint |
@@ -192,6 +193,11 @@ Common options:
 
 Use `doubletake -help` or `man doubletake` for all options, and
 `doubletake -version` when reporting a problem.
+
+On Wayland, run `doubletake -wayland-source window` to choose an application
+window. Use `-wayland-source virtual` to request an extended desktop. Both
+require a screencast portal that advertises the requested source. Window and
+virtual-display selections are made for each new portal session.
 
 ## Play media
 

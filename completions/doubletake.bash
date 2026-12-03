@@ -25,6 +25,7 @@ _doubletake_complete_value()
         mirror-timing) _doubletake_complete_words 'auto ntp' ;;
         fairplay-version) _doubletake_complete_words '0 2 3' ;;
         audio-source) _doubletake_complete_words 'output monitor' ;;
+        wayland-source) _doubletake_complete_words 'monitor window virtual' ;;
         cred-backend) _doubletake_complete_words 'file keyring' ;;
         resolution|s) _doubletake_complete_words 'max 1280x720 1920x1080 2560x1440 3840x2160' ;;
         creds|socket|video-source) _filedir ;;
@@ -71,7 +72,7 @@ _doubletake()
             -play-url|--play-url|\
             -resolution|--resolution|-s|--s|-socket|--socket|-target|--target|\
             -target-latency-ms|--target-latency-ms|-video-codec|--video-codec|\
-            -video-source|--video-source|-x11-window-id|--x11-window-id|-x11-window-name|--x11-window-name)
+            -video-source|--video-source|-wayland-source|--wayland-source|-x11-window-id|--x11-window-id|-x11-window-name|--x11-window-name)
                 if ((i + 1 == cword)); then option=${words[i]}; else ((i++)); fi
                 ;;
             -*) ;;
@@ -92,7 +93,7 @@ _doubletake()
         -audio-source -bitrate -code -cred-backend -creds -daemonize -debug \
         -device-id -fairplay-version -fps -h -help -hwaccel -mirror-timing -no-audio -no-video -no-cursor -pair -port \
         -play-url -port-range -resolution -s -socket -target -target-latency-ms -test \
-        -version -video-codec -video-source -x11-window-id -x11-window-name
+        -version -video-codec -video-source -wayland-source -x11-window-id -x11-window-name
 }
 
 _doubletake_remote()

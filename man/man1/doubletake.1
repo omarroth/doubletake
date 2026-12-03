@@ -191,6 +191,12 @@ Capture one X11 window by name. Window IDs are unambiguous, so prefer
 .B \-x11-window-id
 when available.
 .TP
+.B \-wayland-source \fImonitor|window|virtual\fR
+Choose the source in the Wayland screencast portal. Use \fBwindow\fR to
+share one application window or \fBvirtual\fR to request an extended
+desktop. The portal must advertise the selected source type. In daemon
+mode this option applies to desktop mirroring sessions.
+.TP
 .B \-no-cursor
 Omit the pointer from screen capture.
 .TP
