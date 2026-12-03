@@ -20,10 +20,13 @@ const (
 	broadcastSinkQueueChunks = 4096
 
 	// Shared encoded fan-out needs at least a quarter second of nominal samples
-	// for scheduler and transport bursts. Encoded reference pictures cannot be
-	// dropped to catch up, so a sustained backlog disconnects only that receiver.
-	// Byte and chunk bounds cap memory independently of each receiver's lead.
+	// for scheduler and transport bursts. Byte and chunk bounds cap memory
+	// independently of each receiver's lead.
 	broadcastSinkFrameQueueDuration = 250 * time.Millisecond
+
+	// Allow a fallen-behind sink to read a fresh access point. Sustained
+	// backpressure or a producer without a usable access point is terminal.
+	broadcastSinkRecoveryTimeout = 2 * time.Second
 
 	// Source shutdown normally races with consumers draining their last few
 	// buffers. Do not let a receiver that stopped reading keep Run alive forever.
@@ -52,6 +55,8 @@ type BroadcastCapture struct {
 	// adjacent PTS values. A leaky upstream queue can legitimately create large
 	// PTS gaps while only one encoded picture is pending.
 	frameDuration time.Duration
+	codec         VideoCodec
+	keyFrames     chan struct{}
 	mu            sync.Mutex
 	done          chan struct{}
 	err           error // set before done is closed
@@ -93,6 +98,8 @@ type BroadcastSink struct {
 	maxFrameQueueDuration time.Duration
 	backpressure          bool
 	blockedProducers      int // number waiting for queue handoff; guarded by mu
+	waitingForAccessPoint bool
+	recoveryTimer         *time.Timer
 
 	inputClosed   bool  // the source ended; drain queue, then return EOF
 	closed        bool  // removed or failed; discard queue and return terminalErr
@@ -138,13 +145,18 @@ func NewBroadcastCaptureWithFrameRate(src *ScreenCapture, fps int) *BroadcastCap
 	if fps <= 0 {
 		fps = 30
 	}
-	return &BroadcastCapture{
+	broadcast := &BroadcastCapture{
 		src:           src,
 		frames:        src != nil && src.frames != nil,
 		frameDuration: time.Second / time.Duration(fps),
 		done:          make(chan struct{}),
 		drainTimeout:  broadcastSinkDrainTimeout,
 	}
+	if broadcast.frames && !src.finite && (src.runtime != nil || src.requestSourceKeyFrame != nil) {
+		broadcast.codec = normalizeVideoCodec(src.Format().Codec)
+		broadcast.keyFrames = make(chan struct{}, 1)
+	}
+	return broadcast
 }
 
 // AddSink registers a shared fan-out reader before or while Run is active. A
@@ -223,6 +235,9 @@ func (bc *BroadcastCapture) RemoveSink(s *BroadcastSink) {
 // not terminal.
 func (bc *BroadcastCapture) Run() error {
 	if bc.frames {
+		if bc.keyFrames != nil {
+			go bc.requestKeyFrames()
+		}
 		return bc.runFrames()
 	}
 	buf := make([]byte, 256*1024)
@@ -262,6 +277,19 @@ func (bc *BroadcastCapture) Run() error {
 		if readErr != nil {
 			bc.finish(readErr)
 			return readErr
+		}
+	}
+}
+
+func (bc *BroadcastCapture) requestKeyFrames() {
+	for {
+		select {
+		case <-bc.done:
+			return
+		case <-bc.keyFrames:
+			if err := bc.src.RequestKeyFrame(); err != nil {
+				dbg("[CAPTURE] relay keyframe request: %v", err)
+			}
 		}
 	}
 }
@@ -402,9 +430,8 @@ func (s *BroadcastSink) frameQueueExceedsLimitsLocked(frame VideoAccessUnit) boo
 // The same backing bytes can safely be referenced by every receiver queue.
 // An explicitly single-destination sink waits once one AU is pending, rather
 // than accumulating encoded references which cannot safely be dropped. Shared
-// fan-out is nonblocking and detaches only the sink which exceeds doubletake's
-// nominal-duration relay budget. Detachment does not discard individual
-// encoded references.
+// fan-out is nonblocking. A live encoder can restart an overflowing sink at
+// an independent access point while the healthy sinks retain continuity.
 func (s *BroadcastSink) enqueueFrame(frame VideoAccessUnit) error {
 	if len(frame.AnnexB) == 0 {
 		return nil
@@ -412,11 +439,12 @@ func (s *BroadcastSink) enqueueFrame(frame VideoAccessUnit) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	overflow := false
 	for {
 		if s.closed || s.inputClosed {
 			return io.ErrClosedPipe
 		}
-		if len(s.frameQueue) == 0 && len(frame.AnnexB) > s.maxQueuedBytes {
+		if len(frame.AnnexB) > s.maxQueuedBytes {
 			s.abortLocked(errBroadcastSinkBacklog)
 			return errBroadcastSinkBacklog
 		}
@@ -427,16 +455,105 @@ func (s *BroadcastSink) enqueueFrame(frame VideoAccessUnit) error {
 			continue
 		}
 		if s.frameQueueExceedsLimitsLocked(frame) {
-			s.abortLocked(errBroadcastSinkBacklog)
-			return errBroadcastSinkBacklog
+			if s.backpressure || s.owner == nil || s.owner.keyFrames == nil {
+				s.abortLocked(errBroadcastSinkBacklog)
+				return errBroadcastSinkBacklog
+			}
+			s.dropPendingFramesLocked()
+			s.startRecoveryTimerLocked()
+			s.waitingForAccessPoint = true
+			overflow = true
 		}
 		break
+	}
+	if s.waitingForAccessPoint {
+		if !isRelayAccessPoint(s.owner.codec, frame.AnnexB) {
+			if overflow {
+				select {
+				case s.owner.keyFrames <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		}
+		s.waitingForAccessPoint = false
+		frame.RefreshDecoder = true
 	}
 	s.frameQueue = append(s.frameQueue, frame)
 	s.queuedBytes += len(frame.AnnexB)
 	s.queuedFrameDuration += s.frameDuration
 	s.cond.Signal()
 	return nil
+}
+
+func isRelayAccessPoint(codec VideoCodec, annexB []byte) bool {
+	var randomAccess, sps, pps bool
+	vps := codec != VideoCodecHEVC
+	for _, unit := range splitAnnexBAccessUnit(annexB) {
+		raw := stripStartCode(unit)
+		if len(raw) == 0 {
+			continue
+		}
+		if codec == VideoCodecHEVC {
+			if len(raw) < 2 {
+				continue
+			}
+			switch hevcNALType(raw) {
+			case 17, 18, 19, 20: // BLA/IDR without pictures needing an older GOP.
+				randomAccess = true
+			case 32:
+				vps = true
+			case 33:
+				sps = true
+			case 34:
+				pps = true
+			}
+		} else {
+			switch raw[0] & 31 {
+			case 5:
+				randomAccess = true
+			case 7:
+				sps = true
+			case 8:
+				pps = true
+			}
+		}
+	}
+	return randomAccess && vps && sps && pps
+}
+
+func (s *BroadcastSink) startRecoveryTimerLocked() {
+	if s.recoveryTimer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(broadcastSinkRecoveryTimeout, func() {
+		s.mu.Lock()
+		expired := s.recoveryTimer == timer
+		if expired {
+			s.abortLocked(errBroadcastSinkBacklog)
+		}
+		s.mu.Unlock()
+		if expired {
+			s.owner.RemoveSink(s)
+		}
+	})
+	s.recoveryTimer = timer
+	dbg("[CAPTURE] shared receiver backlog, waiting for a fresh access point")
+}
+
+func (s *BroadcastSink) stopRecoveryTimerLocked() {
+	if s.recoveryTimer != nil {
+		s.recoveryTimer.Stop()
+		s.recoveryTimer = nil
+	}
+}
+
+func (s *BroadcastSink) dropPendingFramesLocked() {
+	clear(s.frameQueue)
+	s.frameQueue = nil
+	s.queuedBytes = 0
+	s.queuedFrameDuration = 0
 }
 
 func (s *BroadcastSink) queueEmptyLocked() bool {
@@ -447,6 +564,7 @@ func (s *BroadcastSink) queueEmptyLocked() bool {
 func (s *BroadcastSink) finish() {
 	s.mu.Lock()
 	if !s.closed && !s.inputClosed {
+		s.stopRecoveryTimerLocked()
 		s.inputClosed = true
 		if s.queueEmptyLocked() {
 			s.closeDoneLocked()
@@ -465,9 +583,9 @@ func (s *BroadcastSink) abort() {
 
 // abortLocked makes queue failure and its reader-visible error atomic. A
 // concurrent Close or subsequent RemoveSink must not turn overflow into EOF.
-// Never resume after discarding encoded reference pictures.
 func (s *BroadcastSink) abortLocked(err error) {
 	if !s.closed {
+		s.stopRecoveryTimerLocked()
 		s.terminalErr = err
 		s.closed = true
 		s.inputClosed = true
@@ -475,13 +593,8 @@ func (s *BroadcastSink) abortLocked(err error) {
 			s.queue[i] = nil
 		}
 		s.queue = nil
-		for i := range s.frameQueue {
-			s.frameQueue[i].AnnexB = nil
-		}
-		s.frameQueue = nil
+		s.dropPendingFramesLocked()
 		s.headOffset = 0
-		s.queuedBytes = 0
-		s.queuedFrameDuration = 0
 		s.closeDoneLocked()
 		s.cond.Broadcast()
 	}
@@ -551,6 +664,9 @@ func (s *BroadcastSink) ReadVideoAccessUnit() (VideoAccessUnit, error) {
 	}
 
 	frame := s.frameQueue[0]
+	if frame.RefreshDecoder {
+		s.stopRecoveryTimerLocked()
+	}
 	s.frameQueue[0].AnnexB = nil
 	s.frameQueue = s.frameQueue[1:]
 	s.queuedBytes -= len(frame.AnnexB)

@@ -23,6 +23,9 @@ var annexBLongStartCode = [...]byte{0, 0, 0, 1}
 type VideoAccessUnit struct {
 	AnnexB []byte
 	PTS    time.Time
+	// RefreshDecoder marks the first independently decodable picture after a
+	// relay dropped queued pictures. The receiver needs decoder config again.
+	RefreshDecoder bool
 }
 
 // videoAccessUnitReader is the timestamp-preserving boundary between a

@@ -1787,7 +1787,7 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 				if !ok {
 					return fmt.Errorf("map %s capture PTS %v to receiver clock", codec, unit.PTS)
 				}
-				if frame.keyframe && (resendConfig.Swap(false) || packetizer.needsConfiguration()) {
+				if frame.keyframe && (resendConfig.Swap(false) || unit.RefreshDecoder || packetizer.needsConfiguration()) {
 					config, width, height, err := packetizer.configuration()
 					if err != nil {
 						return err
