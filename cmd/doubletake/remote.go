@@ -19,6 +19,7 @@ func runRemote(args []string) int {
 	flags := flag.NewFlagSet("doubletake remote", flag.ContinueOnError)
 	host := flags.String("target", "", "Apple TV IP address or hostname")
 	port := flags.Int("port", 7000, "AirPlay port")
+	companionPort := flags.Int("companion-port", 0, "Companion Link port (default: discover via mDNS)")
 	deviceID := flags.String("device-id", "", "Expected receiver device ID")
 	creds := flags.String("creds", airplay.DefaultCredentialsPath(), "Path to saved pairing credentials")
 	backend := flags.String("cred-backend", "file", "Credential storage backend: file or keyring")
@@ -26,6 +27,7 @@ func runRemote(args []string) int {
 		fmt.Fprintln(flags.Output(), "Usage: doubletake remote -target HOST [flags] [COMMAND]")
 		fmt.Fprintln(flags.Output(), "Commands: pair, play, pause, play-pause, volume-up, volume-down")
 		fmt.Fprintln(flags.Output(), "Navigation: up, down, left, right, select, back, home")
+		fmt.Fprintln(flags.Output(), "Companion: pair-companion, wake, sleep, power-status, swipe DIRECTION, tap, type TEXT")
 		fmt.Fprintln(flags.Output(), "Leave COMMAND out to use the keyboard remote.")
 		flags.PrintDefaults()
 	}
@@ -36,15 +38,35 @@ func runRemote(args []string) int {
 		return 2
 	}
 	action := airplay.RemoteAction(flags.Arg(0))
+	companion, wantArgs := false, 1
 	switch action {
-	case "", "pair", airplay.RemotePlay, airplay.RemotePause, airplay.RemotePlayPause, airplay.RemoteVolumeUp, airplay.RemoteVolumeDown,
+	case "":
+		wantArgs = 0
+	case "pair", airplay.RemotePlay, airplay.RemotePause, airplay.RemotePlayPause, airplay.RemoteVolumeUp, airplay.RemoteVolumeDown,
 		airplay.RemoteUp, airplay.RemoteDown, airplay.RemoteLeft, airplay.RemoteRight, airplay.RemoteSelect, airplay.RemoteBack, airplay.RemoteHome:
+	case "pair-companion", "wake", "sleep", "power-status", "tap":
+		companion = true
+	case "swipe", "type":
+		companion, wantArgs = true, 2
 	default:
 		fmt.Fprintf(os.Stderr, "doubletake remote: unknown command %q\n", action)
 		return 2
 	}
-	if *host == "" || *port < 1 || *port > 65535 || flags.NArg() > 1 {
+	if *host == "" || *port < 1 || *port > 65535 || *companionPort < 0 || *companionPort > 65535 || flags.NArg() != wantArgs {
 		flags.Usage()
+		return 2
+	}
+	if companion && *deviceID != "" {
+		fmt.Fprintln(os.Stderr, "doubletake remote: -device-id applies to AirPlay commands; Companion uses the paired -target")
+		return 2
+	}
+	arg := flags.Arg(1)
+	if action == "swipe" && arg != "up" && arg != "down" && arg != "left" && arg != "right" {
+		fmt.Fprintln(os.Stderr, "doubletake remote: swipe expects up, down, left, or right")
+		return 2
+	}
+	if action == "type" && arg == "" {
+		fmt.Fprintln(os.Stderr, "doubletake remote: specify text to type")
 		return 2
 	}
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
@@ -52,7 +74,7 @@ func runRemote(args []string) int {
 		case "":
 			fmt.Fprintln(os.Stderr, "doubletake remote: specify a command when stdin is not a terminal")
 			return 2
-		case "pair":
+		case "pair", "pair-companion":
 			fmt.Fprintln(os.Stderr, "doubletake remote: pairing requires a terminal to enter the PIN")
 			return 2
 		}
@@ -60,18 +82,22 @@ func runRemote(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	hostName := strings.TrimPrefix(strings.TrimSuffix(*host, "]"), "[")
 	target := airplay.RemoteTarget{
-		Host: strings.TrimPrefix(strings.TrimSuffix(*host, "]"), "["), Port: *port,
+		Host: hostName, Port: *port,
 		DeviceID: *deviceID, Password: os.Getenv("DOUBLETAKE_CODE"),
 	}
 	store, err := newCredentialStore(*backend, *creds)
 	if err == nil {
-		if action == "pair" {
+		switch {
+		case companion:
+			err = controlCompanion(ctx, airplay.CompanionTarget{Host: hostName, Port: *companionPort}, store, action, arg)
+		case action == "pair":
 			err = airplay.PairAppleTVRemote(ctx, target, store, func() (string, error) { return readRemotePIN(ctx) })
 			if err == nil {
 				fmt.Println("Apple TV remote paired.")
 			}
-		} else {
+		default:
 			err = controlAppleTV(ctx, target, store, action)
 		}
 	}
@@ -80,6 +106,38 @@ func runRemote(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+func controlCompanion(ctx context.Context, target airplay.CompanionTarget, store *airplay.CredentialStore, action airplay.RemoteAction, arg string) error {
+	if action == "pair-companion" {
+		if err := airplay.PairAppleTVCompanion(ctx, target, store, func() (string, error) { return readRemotePIN(ctx) }); err != nil {
+			return err
+		}
+		fmt.Println("Apple TV Companion Link paired.")
+		return nil
+	}
+	remote, err := airplay.OpenAppleTVCompanion(ctx, target, store)
+	if err != nil {
+		return err
+	}
+	defer remote.Close()
+	switch action {
+	case "wake", "sleep":
+		return remote.SetPower(ctx, action == "wake")
+	case "power-status":
+		state, err := remote.PowerState(ctx)
+		if err == nil {
+			fmt.Println(state)
+		}
+		return err
+	case "swipe":
+		return remote.Swipe(ctx, arg)
+	case "tap":
+		return remote.Tap(ctx)
+	case "type":
+		return remote.TypeText(ctx, arg)
+	}
+	return fmt.Errorf("unknown Companion command %q", action)
 }
 
 func readRemotePIN(ctx context.Context) (string, error) {
@@ -194,6 +252,9 @@ func (k *remoteKeyboard) read(key byte) (airplay.RemoteAction, bool) {
 		return "", false
 	}
 	if k.escape == '[' || k.escape == 'O' {
+		if key >= 0x20 && key <= 0x3f {
+			return "", false
+		}
 		k.escape = 0
 		switch key {
 		case 'A':

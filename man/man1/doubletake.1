@@ -250,6 +250,14 @@ The commands are \fBpair\fR, \fBplay\fR, \fBpause\fR, \fBplay-pause\fR,
 \fBright\fR, \fBselect\fR, \fBback\fR, and \fBhome\fR. Without a command,
 use the arrow keys to move, Enter to select, b for Back, and h for Home.
 Space or p toggles playback, 9 lowers volume, 0 raises volume, and q exits.
+.PP
+Use \fBpair-companion\fR once to enable \fBwake\fR, \fBsleep\fR,
+\fBpower-status\fR, \fBswipe\fR \fIDIRECTION\fR, \fBtap\fR, and
+\fBtype\fR \fITEXT\fR. Use the same target for pairing and subsequent
+commands. The Companion Link port is discovered via mDNS or set with
+\fB\-companion-port\fR. Wake requires a reachable Companion service, and
+typing requires an active text field. Swipe directions are up, down, left,
+and right.
 .SH DAEMON MODE
 Start the daemon with \fBdoubletake \-daemonize\fR and control it with
 \fBdoubletake ctl\fR. To use a custom control socket, pass

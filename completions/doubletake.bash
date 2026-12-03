@@ -28,7 +28,7 @@ _doubletake_complete_value()
         cred-backend) _doubletake_complete_words 'file keyring' ;;
         resolution|s) _doubletake_complete_words 'max 1280x720 1920x1080 2560x1440 3840x2160' ;;
         creds|socket|video-source) _filedir ;;
-        target|port|code|device-id|fps|bitrate|target-latency-ms|port-range|play-url|x11-window-id|x11-window-name) ;;
+        target|port|companion-port|code|device-id|fps|bitrate|target-latency-ms|port-range|play-url|x11-window-id|x11-window-name) ;;
         pair|test|no-audio|no-video|debug|daemonize|no-cursor|version)
             if [[ $assigned != true ]]; then return 1; fi
             _doubletake_complete_words 'true false'
@@ -99,11 +99,15 @@ _doubletake_remote()
 {
     local i option='' options_done=false assigned=false
     for ((i = 2; i < cword; i++)); do
-        [[ $options_done == false ]] || return
+        if [[ $options_done == true && ${words[i]} != swipe ]]; then return; fi
         case ${words[i]} in
             --) options_done=true ;;
-            -target|--target|-port|--port|-device-id|--device-id|-creds|--creds|-cred-backend|--cred-backend)
+            -target|--target|-port|--port|-companion-port|--companion-port|-device-id|--device-id|-creds|--creds|-cred-backend|--cred-backend)
                 if ((i + 1 == cword)); then option=${words[i]}; else ((i++)); fi
+                ;;
+            swipe)
+                if ((i + 1 == cword)); then _doubletake_complete_words 'up down left right'; fi
+                return
                 ;;
             -*) ;;
             *) return ;;
@@ -117,13 +121,13 @@ _doubletake_remote()
     option=${option#-}
     option=${option#-}
     case $option in
-        target|port|device-id|creds|cred-backend) _doubletake_complete_value && return ;;
+        target|port|companion-port|device-id|creds|cred-backend) _doubletake_complete_value && return ;;
     esac
     if [[ $assigned == true ]]; then return; fi
     if [[ $options_done == false && $cur == -* ]]; then
-        _doubletake_complete_flags -target -port -device-id -creds -cred-backend -h -help
+        _doubletake_complete_flags -target -port -companion-port -device-id -creds -cred-backend -h -help
     else
-        _doubletake_complete_words 'pair play pause play-pause volume-up volume-down up down left right select back home'
+        _doubletake_complete_words 'pair play pause play-pause volume-up volume-down up down left right select back home pair-companion wake sleep power-status swipe tap type'
     fi
 }
 

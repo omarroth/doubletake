@@ -237,6 +237,19 @@ Use the arrow keys to move, **Enter** to select, **b** for Back, and **h** for
 Home. **Space** or **p** toggles playback, **9** and **0** change volume, and
 **q** quits. Run `doubletake remote -help` for one-shot commands.
 
+Pair Companion Link once for power, trackpad, and keyboard controls:
+
+```sh
+doubletake remote -target apple-tv.local pair-companion
+doubletake remote -target apple-tv.local wake
+doubletake remote -target apple-tv.local swipe left
+```
+
+Companion also supports `sleep`, `power-status`, `tap`, and `type "text"`.
+Use the same target for pairing and commands. Discovery uses mDNS unless you
+set `-companion-port`. Wake requires a reachable Companion service, and typing
+requires a focused text field.
+
 ## Multiple receivers
 
 Start the daemon, then control it from another terminal:
