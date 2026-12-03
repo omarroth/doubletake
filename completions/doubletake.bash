@@ -123,7 +123,7 @@ _doubletake_remote()
     if [[ $options_done == false && $cur == -* ]]; then
         _doubletake_complete_flags -target -port -device-id -creds -cred-backend -h -help
     else
-        _doubletake_complete_words 'pair play pause play-pause volume-up volume-down'
+        _doubletake_complete_words 'pair play pause play-pause volume-up volume-down up down left right select back home'
     fi
 }
 

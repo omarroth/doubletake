@@ -75,7 +75,10 @@ func TestAppleTVRemoteRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer remote.Close()
-	for _, action := range []RemoteAction{RemotePlay, RemotePause, RemotePlayPause, RemoteVolumeUp, RemoteVolumeDown} {
+	for _, action := range []RemoteAction{
+		RemotePlay, RemotePause, RemotePlayPause, RemoteVolumeUp, RemoteVolumeDown,
+		RemoteUp, RemoteDown, RemoteLeft, RemoteRight, RemoteSelect, RemoteBack, RemoteHome,
+	} {
 		if err := remote.Send(ctx, action); err != nil {
 			t.Fatalf("%s: %v", action, err)
 		}
@@ -235,6 +238,13 @@ func serveTestMRP(listener net.Listener, secret []byte, seed uint64, ready chan<
 		{1, 6, "0801", 2}, {1, 6, "0802", 2}, {1, 6, "0803", 2},
 		{8, 13, "000c00e90001", 0}, {8, 13, "000c00e90000", 0}, {42, 0, "", 42},
 		{8, 13, "000c00ea0001", 0}, {8, 13, "000c00ea0000", 0}, {42, 0, "", 42},
+		{8, 13, "0001008c0001", 0}, {8, 13, "0001008c0000", 0}, {42, 0, "", 42},
+		{8, 13, "0001008d0001", 0}, {8, 13, "0001008d0000", 0}, {42, 0, "", 42},
+		{8, 13, "0001008b0001", 0}, {8, 13, "0001008b0000", 0}, {42, 0, "", 42},
+		{8, 13, "0001008a0001", 0}, {8, 13, "0001008a0000", 0}, {42, 0, "", 42},
+		{8, 13, "000100890001", 0}, {8, 13, "000100890000", 0}, {42, 0, "", 42},
+		{8, 13, "000100860001", 0}, {8, 13, "000100860000", 0}, {42, 0, "", 42},
+		{8, 13, "000c00400001", 0}, {8, 13, "000c00400000", 0}, {42, 0, "", 42},
 	}
 	for i, exchange := range exchanges {
 		frame, wire, err := readTestMRP(channel)

@@ -233,10 +233,9 @@ doubletake remote -target apple-tv.local
 doubletake remote -target apple-tv.local pause
 ```
 
-Interactive keys are **Space** or **p** to toggle playback, **9** and **0** to
-lower and raise volume, and **q** to quit. The `play`, `pause`, `play-pause`,
-`volume-up`, and `volume-down` commands control the Apple TV's active player
-and output. Volume adjustment depends on the connected audio equipment.
+Use the arrow keys to move, **Enter** to select, **b** for Back, and **h** for
+Home. **Space** or **p** toggles playback, **9** and **0** change volume, and
+**q** quits. Run `doubletake remote -help` for one-shot commands.
 
 ## Multiple receivers
 

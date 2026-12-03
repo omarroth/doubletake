@@ -25,7 +25,8 @@ func runRemote(args []string) int {
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: doubletake remote -target HOST [flags] [COMMAND]")
 		fmt.Fprintln(flags.Output(), "Commands: pair, play, pause, play-pause, volume-up, volume-down")
-		fmt.Fprintln(flags.Output(), "Without a command: Space/p toggles playback, 9/0 change volume, q exits.")
+		fmt.Fprintln(flags.Output(), "Navigation: up, down, left, right, select, back, home")
+		fmt.Fprintln(flags.Output(), "Leave COMMAND out to use the keyboard remote.")
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -36,7 +37,8 @@ func runRemote(args []string) int {
 	}
 	action := airplay.RemoteAction(flags.Arg(0))
 	switch action {
-	case "", "pair", airplay.RemotePlay, airplay.RemotePause, airplay.RemotePlayPause, airplay.RemoteVolumeUp, airplay.RemoteVolumeDown:
+	case "", "pair", airplay.RemotePlay, airplay.RemotePause, airplay.RemotePlayPause, airplay.RemoteVolumeUp, airplay.RemoteVolumeDown,
+		airplay.RemoteUp, airplay.RemoteDown, airplay.RemoteLeft, airplay.RemoteRight, airplay.RemoteSelect, airplay.RemoteBack, airplay.RemoteHome:
 	default:
 		fmt.Fprintf(os.Stderr, "doubletake remote: unknown command %q\n", action)
 		return 2
@@ -128,7 +130,7 @@ func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *air
 		return err
 	}
 	defer term.Restore(fd, state)
-	fmt.Fprint(os.Stderr, "Space/p play/pause · 9 volume down · 0 volume up · q quit\r\n")
+	fmt.Fprint(os.Stderr, "Arrows move · Enter select · b back · h home · Space/p play/pause · 9/0 volume · q quit\r\n")
 
 	input := make(chan byte)
 	inputError := make(chan error, 1)
@@ -151,6 +153,7 @@ func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *air
 			}
 		}
 	}()
+	var keys remoteKeyboard
 	for {
 		select {
 		case <-ctx.Done():
@@ -160,16 +163,11 @@ func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *air
 		case err := <-inputError:
 			return err
 		case key := <-input:
-			switch key {
-			case 'q', 3: // Ctrl-C is delivered as a byte in raw mode.
+			action, quit := keys.read(key)
+			if quit {
 				return nil
-			case ' ', 'p':
-				action = airplay.RemotePlayPause
-			case '9':
-				action = airplay.RemoteVolumeDown
-			case '0':
-				action = airplay.RemoteVolumeUp
-			default:
+			}
+			if action == "" {
 				continue
 			}
 			if err := remote.Send(ctx, action); err != nil {
@@ -177,4 +175,54 @@ func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *air
 			}
 		}
 	}
+}
+
+type remoteKeyboard struct {
+	escape byte
+}
+
+func (k *remoteKeyboard) read(key byte) (airplay.RemoteAction, bool) {
+	if key == 3 { // Ctrl-C arrives as a byte in raw mode.
+		return "", true
+	}
+	if key == 0x1b {
+		k.escape = key
+		return "", false
+	}
+	if k.escape == 0x1b && (key == '[' || key == 'O') {
+		k.escape = key
+		return "", false
+	}
+	if k.escape == '[' || k.escape == 'O' {
+		k.escape = 0
+		switch key {
+		case 'A':
+			return airplay.RemoteUp, false
+		case 'B':
+			return airplay.RemoteDown, false
+		case 'C':
+			return airplay.RemoteRight, false
+		case 'D':
+			return airplay.RemoteLeft, false
+		}
+		return "", false
+	}
+	k.escape = 0
+	switch key {
+	case 'q':
+		return "", true
+	case ' ', 'p':
+		return airplay.RemotePlayPause, false
+	case '9':
+		return airplay.RemoteVolumeDown, false
+	case '0':
+		return airplay.RemoteVolumeUp, false
+	case '\r', '\n':
+		return airplay.RemoteSelect, false
+	case 'b', 0x7f, 0x08:
+		return airplay.RemoteBack, false
+	case 'h':
+		return airplay.RemoteHome, false
+	}
+	return "", false
 }

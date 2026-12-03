@@ -31,10 +31,18 @@ const (
 	RemotePlayPause  RemoteAction = "play-pause"
 	RemoteVolumeUp   RemoteAction = "volume-up"
 	RemoteVolumeDown RemoteAction = "volume-down"
+	RemoteUp         RemoteAction = "up"
+	RemoteDown       RemoteAction = "down"
+	RemoteLeft       RemoteAction = "left"
+	RemoteRight      RemoteAction = "right"
+	RemoteSelect     RemoteAction = "select"
+	RemoteBack       RemoteAction = "back"
+	RemoteHome       RemoteAction = "home"
 )
 
 func (r *AppleTVRemote) Send(ctx context.Context, action RemoteAction) error {
-	var command, usage uint64
+	var command uint64
+	var page, usage uint16
 	switch action {
 	case RemotePlay:
 		command = 1
@@ -43,13 +51,27 @@ func (r *AppleTVRemote) Send(ctx context.Context, action RemoteAction) error {
 	case RemotePlayPause:
 		command = 3
 	case RemoteVolumeUp:
-		usage = 0xe9
+		page, usage = 0x0c, 0xe9
 	case RemoteVolumeDown:
-		usage = 0xea
+		page, usage = 0x0c, 0xea
+	case RemoteUp:
+		page, usage = 0x01, 0x8c
+	case RemoteDown:
+		page, usage = 0x01, 0x8d
+	case RemoteLeft:
+		page, usage = 0x01, 0x8b
+	case RemoteRight:
+		page, usage = 0x01, 0x8a
+	case RemoteSelect:
+		page, usage = 0x01, 0x89
+	case RemoteBack:
+		page, usage = 0x01, 0x86
+	case RemoteHome:
+		page, usage = 0x0c, 0x40
 	default:
 		return fmt.Errorf("unknown remote action %q", action)
 	}
-	return r.mrp.sendAction(ctx, command, uint16(usage))
+	return r.mrp.sendAction(ctx, command, page, usage)
 }
 
 type remotePending struct {
@@ -103,7 +125,7 @@ func (p *remoteProtocol) initialize(ctx context.Context, pairingID string) error
 	return nil
 }
 
-func (p *remoteProtocol) sendAction(ctx context.Context, command uint64, usage uint16) error {
+func (p *remoteProtocol) sendAction(ctx context.Context, command uint64, page, usage uint16) error {
 	p.commandMu.Lock()
 	defer p.commandMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -119,9 +141,9 @@ func (p *remoteProtocol) sendAction(ctx context.Context, command uint64, usage u
 		}
 		return checkMRPCommandResult(result.commandResult)
 	}
-	// Apple TV expects a consumer HID press and release for volume buttons.
+	// Apple TV expects separate HID press and release events.
 	for _, down := range []bool{true, false} {
-		if err := p.send(mrpSendHIDEvent, 13, mrpBytes(nil, 1, remoteVolumeEvent(usage, down)), ""); err != nil {
+		if err := p.send(mrpSendHIDEvent, 13, mrpBytes(nil, 1, remoteHIDEvent(page, usage, down)), ""); err != nil {
 			return err
 		}
 	}
@@ -130,13 +152,14 @@ func (p *remoteProtocol) sendAction(ctx context.Context, command uint64, usage u
 	return err
 }
 
-func remoteVolumeEvent(usage uint16, down bool) []byte {
+func remoteHIDEvent(page, usage uint16, down bool) []byte {
 	// Serialized IOHID keyboard event. Header and trailer constants describe
 	// one keyboard event; the timestamp, usage and key state are per event.
 	event := [60]byte{
-		16: 1, 24: 2, 28: 0x20, 32: 3, 36: 1, 44: 0x0c, 56: 1,
+		16: 1, 24: 2, 28: 0x20, 32: 3, 36: 1, 56: 1,
 	}
 	binary.LittleEndian.PutUint64(event[:8], uint64(time.Since(appStartTime).Nanoseconds()))
+	binary.BigEndian.PutUint16(event[43:45], page)
 	binary.BigEndian.PutUint16(event[45:47], usage)
 	if down {
 		event[48] = 1
