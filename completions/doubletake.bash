@@ -27,7 +27,7 @@ _doubletake_complete_value()
         cred-backend) _doubletake_complete_words 'file keyring' ;;
         resolution|s) _doubletake_complete_words 'max 1280x720 1920x1080 2560x1440 3840x2160' ;;
         creds|socket|video-source) _filedir ;;
-        target|port|code|device-id|fps|bitrate|target-latency-ms|port-range|x11-window-id|x11-window-name) ;;
+        target|port|code|device-id|fps|bitrate|target-latency-ms|port-range|play-url|x11-window-id|x11-window-name) ;;
         pair|test|no-audio|no-video|debug|daemonize|no-cursor|version)
             if [[ $assigned != true ]]; then return 1; fi
             _doubletake_complete_words 'true false'
@@ -67,6 +67,7 @@ _doubletake()
             -cred-backend|--cred-backend|-creds|--creds|-device-id|--device-id|\
             -fps|--fps|-hwaccel|--hwaccel|-port|--port|-port-range|--port-range|\
             -mirror-timing|--mirror-timing|\
+            -play-url|--play-url|\
             -resolution|--resolution|-s|--s|-socket|--socket|-target|--target|\
             -target-latency-ms|--target-latency-ms|-video-codec|--video-codec|\
             -video-source|--video-source|-x11-window-id|--x11-window-id|-x11-window-name|--x11-window-name)
@@ -89,7 +90,7 @@ _doubletake()
     _doubletake_complete_flags \
         -audio-source -bitrate -code -cred-backend -creds -daemonize -debug \
         -device-id -fps -h -help -hwaccel -mirror-timing -no-audio -no-video -no-cursor -pair -port \
-        -port-range -resolution -s -socket -target -target-latency-ms -test \
+        -play-url -port-range -resolution -s -socket -target -target-latency-ms -test \
         -version -video-codec -video-source -x11-window-id -x11-window-name
 }
 

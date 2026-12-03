@@ -70,8 +70,23 @@ func (c *AirPlayClient) connectEventChannel(ctx context.Context, port int, clock
 	if port <= 0 {
 		return nil, nil
 	}
+	channel, err := c.dialEventChannel(ctx, port)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		if err := serveEventChannel(ctx, channel, clock); err != nil {
+			dbg("[EVENT] channel failed: %v", err)
+			_ = channel.conn.Close()
+		}
+	}()
+	return channel.conn, nil
+}
+
+func (c *AirPlayClient) dialEventChannel(ctx context.Context, port int) (*eventChannel, error) {
 	address := net.JoinHostPort(c.sessionPeerHost(), strconv.Itoa(port))
-	conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, fmt.Errorf("dial event channel %s: %w", address, err)
 	}
@@ -87,13 +102,7 @@ func (c *AirPlayClient) connectEventChannel(ctx context.Context, port int, clock
 	}
 
 	dbg("[EVENT] connected to receiver event port %s (encrypted=%t)", address, c.encrypted)
-	go func() {
-		if err := serveEventChannel(ctx, channel, clock); err != nil {
-			dbg("[EVENT] channel failed: %v", err)
-			_ = conn.Close()
-		}
-	}()
-	return conn, nil
+	return channel, nil
 }
 
 // Read exposes the decrypted event stream. HAP frame boundaries are not RTSP
@@ -297,6 +306,12 @@ func handleEventRequest(request eventRequest, clock *mediaClock, receivedAt time
 // Command decoding is deliberately best-effort: Apple receivers expect a 200
 // acknowledgement even when a command is irrelevant to this sender.
 func serveEventChannel(ctx context.Context, channel *eventChannel, clock *mediaClock) error {
+	return serveEventRequests(ctx, channel, func(request eventRequest, receivedAt time.Time) error {
+		return handleEventRequest(request, clock, receivedAt)
+	})
+}
+
+func serveEventRequests(ctx context.Context, channel *eventChannel, handle func(eventRequest, time.Time) error) error {
 	done := make(chan struct{})
 	go func() {
 		select {
@@ -319,7 +334,7 @@ func serveEventChannel(ctx context.Context, channel *eventChannel, clock *mediaC
 		receivedAt := time.Now()
 
 		dbg("[EVENT] <- %s %s CSeq=%d body=%d", request.method, request.path, request.cseq, request.bodyLength)
-		if err := handleEventRequest(request, clock, receivedAt); err != nil {
+		if err := handle(request, receivedAt); err != nil {
 			dbg("[EVENT] command ignored: %v", err)
 		}
 

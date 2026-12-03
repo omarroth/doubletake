@@ -116,6 +116,11 @@ In daemon mode, the first live stream defaults to 250 ms for mirroring or
 2 seconds for direct audio. New live streams use the active group's lead.
 A nonzero value sets a common lead at startup, subject to receiver support.
 .TP
+.B \-play-url \fIURL\fR
+Play an HTTP or HTTPS media URL directly on a compatible AirPlay receiver.
+The receiver fetches and decodes the media. Supports progressive media and
+HLS URLs ending in .m3u8 or .m3u. Run in the foreground.
+.TP
 .B \-video-source \fISOURCE\fR
 Play video and audio from a local file or a direct HTTP(S) media URL.
 Requires a GStreamer-enabled sender.

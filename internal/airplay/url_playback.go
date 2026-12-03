@@ -1,0 +1,396 @@
+package airplay
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/url"
+	"path"
+	"strings"
+	"time"
+
+	"howett.net/plist"
+)
+
+const (
+	featureVideoV1       = 0
+	featureVideoV2       = 49
+	videoClientTypeUUID  = "A6B27562-B43A-4F2D-B75F-82391E250194"
+	urlPlaybackStartWait = 25 * time.Second
+)
+
+// ParsePlaybackURL accepts URLs the receiver can fetch with its own player.
+func ParsePlaybackURL(source string) (*url.URL, error) {
+	u, err := url.Parse(source)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, errors.New("receiver playback requires an absolute HTTP or HTTPS URL")
+	}
+	return u, nil
+}
+
+// PlayURL runs a receiver-native playback session on this connected and paired
+// client. It returns after playback, or when the context is canceled. The URL
+// and its media are consumed by the receiver's player.
+func (c *AirPlayClient) PlayURL(ctx context.Context, source string, portMin, portMax int) error {
+	u, err := ParsePlaybackURL(source)
+	if err != nil {
+		return err
+	}
+	if c.conn == nil {
+		return errors.New("receiver playback requires a connected client")
+	}
+
+	v2 := c.info.HasFeature(featureVideoV2)
+	if !v2 && !c.info.HasFeature(featureVideoV1) {
+		return errors.New("receiver does not advertise AirPlay URL playback")
+	}
+	if v2 && !c.encrypted {
+		return errors.New("AirPlay Video V2 requires an encrypted pairing connection")
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	conn := c.conn
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+
+	p := urlPlayback{
+		client: c,
+		uri:    fmt.Sprintf("rtsp://%s/%d", conn.LocalAddr().String(), rand.Uint32()),
+		uuid:   remoteUUID(),
+		media:  "file",
+	}
+	if ext := strings.ToLower(path.Ext(u.Path)); ext == ".m3u8" || ext == ".m3u" {
+		p.media = "streaming"
+	}
+	defer func() {
+		if ctx.Err() == nil && p.cleanupMethod != "" {
+			timer := time.AfterFunc(time.Second, func() { _ = conn.Close() })
+			defer timer.Stop()
+			_, _, _ = c.rtspRequest(p.cleanupMethod, p.cleanupURI, "", nil, p.headers)
+		}
+		if p.event != nil {
+			_ = p.event.conn.Close()
+		}
+		if p.timing != nil {
+			_ = p.timing.Close()
+		}
+	}()
+
+	if c.encrypted {
+		if err := p.setup(ctx, portMin, portMax); err != nil {
+			return err
+		}
+	}
+	if v2 {
+		return p.playQueue(ctx, u.String())
+	}
+	return p.playLegacy(ctx, u.String())
+}
+
+type urlPlayback struct {
+	client        *AirPlayClient
+	uri           string
+	uuid          string
+	media         string
+	headers       map[string]string
+	cleanupMethod string
+	cleanupURI    string
+	timing        net.PacketConn
+	event         *eventChannel
+}
+
+func (p *urlPlayback) setup(ctx context.Context, portMin, portMax int) error {
+	ports, err := allocateConsecutiveUDPPortsInRange(1, portMin, portMax)
+	if err != nil {
+		return fmt.Errorf("allocate URL playback timing port: %w", err)
+	}
+	p.timing = ports[0]
+	ready := false
+	defer func() {
+		if !ready {
+			_ = p.timing.Close()
+			if p.event != nil {
+				_ = p.event.conn.Close()
+			}
+		}
+	}()
+	peer := p.client.conn.RemoteAddr().(*net.TCPAddr)
+	go respondToNTPTiming(ctx, p.timing, func() uint64 { return wallNTPTimestamp(time.Now()) }, peer.IP)
+	id := uuidToMAC(p.client.PairingID)
+	var session struct {
+		EventPort  int `plist:"eventPort"`
+		TimingPort int `plist:"timingPort"`
+	}
+	err = p.setupStreams(map[string]any{
+		"deviceID": id, "macAddress": id, "name": pairingClientName(),
+		"sessionUUID": p.uuid, "sourceVersion": airPlaySourceVersion,
+		"timingProtocol": timingProtocolNTP, "timingPort": p.timing.LocalAddr().(*net.UDPAddr).Port,
+	}, &session)
+	if err != nil {
+		return fmt.Errorf("URL playback session SETUP: %w", err)
+	}
+	p.cleanupMethod, p.cleanupURI = "TEARDOWN", p.uri
+
+	if session.TimingPort > 0 && session.TimingPort <= 65535 {
+		go sendNTPTimingProbesWithClock(ctx, p.timing, p.client.sessionPeerHost(), session.TimingPort, func() uint64 {
+			return wallNTPTimestamp(time.Now())
+		})
+	}
+	if session.EventPort < 1 || session.EventPort > 65535 {
+		return fmt.Errorf("invalid URL playback event port %d", session.EventPort)
+	}
+	p.event, err = p.client.dialEventChannel(ctx, session.EventPort)
+	if err != nil {
+		return err
+	}
+	ready = true
+	return nil
+}
+
+func (p *urlPlayback) setupStreams(body map[string]any, response any) error {
+	data, err := plist.Marshal(body, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	data, headers, err := p.client.rtspRequest("SETUP", p.uri, "application/x-apple-binary-plist", data, p.headers)
+	if err != nil {
+		return err
+	}
+	if session, _, _ := strings.Cut(headers["session"], ";"); session != "" {
+		p.headers = withHeader(p.headers, "Session", session)
+	}
+	_, err = plist.Unmarshal(data, response)
+	return err
+}
+
+func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
+	if p.client.info.DeviceID == "" {
+		return errors.New("receiver did not provide a device ID for URL playback")
+	}
+	itemID := remoteUUID()
+	events := urlPlaybackEvents{itemID: itemID, ready: make(chan struct{}), end: make(chan error, 1)}
+	eventClosed := make(chan error, 1)
+	go func() { eventClosed <- serveEventRequests(ctx, p.event, events.receive) }()
+
+	if _, _, err := p.client.rtspRequest("RECORD", p.uri, "", nil, p.headers); err != nil {
+		return fmt.Errorf("URL playback RECORD: %w", err)
+	}
+	var reply struct {
+		Streams []struct {
+			ID uint64 `plist:"streamID"`
+		} `plist:"streams"`
+	}
+	err := p.setupStreams(map[string]any{"streams": []map[string]any{{
+		"type": 130, "controlType": 1,
+		"channelID":      p.client.info.DeviceID + "-RCS-2",
+		"clientUUID":     remoteUUID(),
+		"clientTypeUUID": videoClientTypeUUID,
+	}}}, &reply)
+	if err != nil {
+		return fmt.Errorf("URL playback stream SETUP: %w", err)
+	}
+	if len(reply.Streams) != 1 || reply.Streams[0].ID == 0 {
+		return errors.New("receiver did not return a URL playback stream ID")
+	}
+	headers := withHeader(p.headers, "X-Apple-StreamID", fmt.Sprint(reply.Streams[0].ID))
+	item := map[string]any{"uuid": itemID, "Content-Location": source, "mediaType": p.media}
+	if p.media == "streaming" {
+		invalidTime := map[string]int{"flags": 0, "value": 0, "epoch": 0, "timescale": 0}
+		item["timeToPausePlayback"], item["timeToPauseBuffering"] = invalidTime, invalidTime
+	} else {
+		item["Start-Position"] = map[string]int{"flags": 1, "value": 0, "epoch": 0, "timescale": 1_000_000_000}
+	}
+	for _, command := range []map[string]any{
+		{"type": "insertPlayQueueItem", "item": item},
+		{"type": "setProperty", "property": "actionAtItemEnd", "value": 1},
+		{"type": "setRate", "rate": 1.0},
+	} {
+		inner, err := plist.Marshal(command, plist.BinaryFormat)
+		if err != nil {
+			return err
+		}
+		if err := p.postPlist("/command", map[string]any{"params": map[string]any{"data": inner}}, headers); err != nil {
+			return fmt.Errorf("URL playback %s: %w", command["type"], err)
+		}
+	}
+	return p.waitForQueue(ctx, events.ready, events.end, eventClosed)
+}
+
+func (p *urlPlayback) postPlist(uri string, body map[string]any, headers map[string]string) error {
+	data, err := plist.Marshal(body, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	_, _, err = p.client.rtspRequest("POST", uri, "application/x-apple-binary-plist", data, headers)
+	return err
+}
+
+func (p *urlPlayback) waitForQueue(ctx context.Context, ready <-chan struct{}, end, closed <-chan error) error {
+	feedback := time.NewTicker(2 * time.Second)
+	defer feedback.Stop()
+	timer := time.NewTimer(urlPlaybackStartWait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ready:
+			ready = nil
+			timer.Stop()
+		case <-timer.C:
+			return errors.New("receiver did not report that URL playback started")
+		case err := <-end:
+			return err
+		case err := <-closed:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				return fmt.Errorf("URL playback event channel: %w", err)
+			}
+			return errors.New("URL playback event channel closed")
+		case <-feedback.C:
+			if err := p.feedback(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (p *urlPlayback) feedback() error {
+	if _, _, err := p.client.rtspRequest("POST", "/feedback", "", nil, p.headers); err != nil {
+		return fmt.Errorf("URL playback feedback: %w", err)
+	}
+	return nil
+}
+
+type urlPlaybackEvents struct {
+	itemID  string
+	ready   chan struct{}
+	end     chan error
+	started bool
+}
+
+func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) error {
+	if request.method != "POST" || request.path != "/command" || len(request.body) == 0 {
+		return nil
+	}
+	var command map[string]any
+	if _, err := plist.Unmarshal(request.body, &command); err != nil {
+		return err
+	}
+	if params, ok := command["params"].(map[string]any); ok {
+		if data, ok := params["data"].([]byte); ok {
+			command = nil
+			if _, err := plist.Unmarshal(data, &command); err != nil {
+				return err
+			}
+		}
+	}
+	params, _ := command["params"].(map[string]any)
+	item, ok := command["item"].(map[string]any)
+	if !ok {
+		item, _ = params["item"].(map[string]any)
+	}
+	if id, _ := item["uuid"].(string); id != "" && !strings.EqualFold(id, events.itemID) {
+		return nil
+	}
+	if command["type"] == "notification" && command["name"] == "itemPlayedToEnd" {
+		events.finish(nil)
+	}
+	if command["type"] != "playbackState" {
+		return nil
+	}
+	state, _ := params["playbackState"].(string)
+	if state == "" {
+		state, _ = command["name"].(string)
+	}
+	switch state {
+	case "playing", "paused":
+		if !events.started {
+			events.started = true
+			close(events.ready)
+		}
+	case "stopped":
+		reason, _ := command["reason"].(string)
+		if reason == "" {
+			reason, _ = params["reason"].(string)
+		}
+		if reason == "ended" || (reason == "" && events.started) {
+			events.finish(nil)
+		} else if reason != "" {
+			events.finish(fmt.Errorf("receiver stopped URL playback: %s", reason))
+		}
+	}
+	return nil
+}
+
+func (events *urlPlaybackEvents) finish(err error) {
+	select {
+	case events.end <- err:
+	default:
+	}
+}
+
+func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
+	if p.event != nil {
+		go func() { _ = serveEventChannel(ctx, p.event, nil) }()
+		if _, _, err := p.client.rtspRequest("RECORD", p.uri, "", nil, p.headers); err != nil {
+			return fmt.Errorf("URL playback RECORD: %w", err)
+		}
+	}
+	p.headers = withHeader(p.headers, "X-Apple-Session-ID", p.uuid)
+	body := map[string]any{"Content-Location": source}
+	if p.client.encrypted {
+		body["Start-Position-Seconds"], body["uuid"] = 0.0, p.uuid
+		body["mediaType"], body["streamType"], body["rate"] = p.media, 1, 1.0
+	} else {
+		body["Start-Position"] = 0.0
+	}
+	if err := p.postPlist("/play", body, p.headers); err != nil {
+		return fmt.Errorf("receiver rejected /play: %w", err)
+	}
+	if p.cleanupMethod == "" {
+		p.cleanupMethod, p.cleanupURI = "POST", "/stop"
+	}
+	if _, _, err := p.client.rtspRequest("POST", "/rate?value=1.000000", "", nil, p.headers); err != nil {
+		return fmt.Errorf("URL playback rate: %w", err)
+	}
+
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	started := false
+	deadline := time.Now().Add(urlPlaybackStartWait)
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if p.client.encrypted {
+				if err := p.feedback(); err != nil {
+					return err
+				}
+			}
+		}
+		data, _, err := p.client.rtspRequest("GET", "/playback-info", "", nil, p.headers)
+		if err != nil {
+			return fmt.Errorf("get URL playback state: %w", err)
+		}
+		var info map[string]any
+		if len(data) != 0 {
+			if _, err := plist.Unmarshal(data, &info); err != nil {
+				return fmt.Errorf("decode URL playback state: %w", err)
+			}
+		}
+		if _, active := info["duration"]; active {
+			started = true
+		} else if started {
+			return nil
+		} else if time.Now().After(deadline) {
+			return errors.New("receiver did not report that URL playback started")
+		}
+	}
+}

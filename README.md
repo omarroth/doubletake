@@ -194,6 +194,16 @@ Use `doubletake -help` or `man doubletake` for all options, and
 
 ## Play media
 
+For receiver-native playback, give a compatible receiver a URL it can fetch:
+
+```sh
+doubletake -target 192.168.1.77 -play-url 'https://example.net/clip.mp4'
+```
+
+This mode supports direct HTTP(S) media URLs, including `.m3u8` HLS.
+The receiver fetches and decodes the media. Playback ends when the receiver
+finishes or you stop doubletake.
+
 ```sh
 doubletake -target 192.168.1.77 -video-source ./clip.mp4
 doubletake -target 192.168.1.77 -video-source - < clip.mkv

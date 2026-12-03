@@ -139,6 +139,7 @@ func main() {
 	videoCodec := flag.String("video-codec", "auto", "Screen codec: auto, h264, or hevc (auto selects the highest usable receiver mode)")
 	testMode := flag.Bool("test", false, "Use synthetic video instead of screen capture for debugging")
 	videoSource := flag.String("video-source", "", "Play media from a file, HTTP(S) URL, or - for stdin (requires a GStreamer build)")
+	playURL := flag.String("play-url", "", "Play an HTTP(S) URL directly on the AirPlay receiver")
 	audioSource := flag.String("audio-source", string(airplay.DefaultAudioSource), "Desktop audio source: monitor (copy default output) or output (selectable doubletake output)")
 	noAudio := flag.Bool("no-audio", false, "Disable audio streaming")
 	noVideo := flag.Bool("no-video", false, "Stream audio only to a receiver with a supported audio endpoint")
@@ -156,6 +157,15 @@ func main() {
 	}
 	if *noVideo && *noAudio {
 		log.Fatal("-no-video and -no-audio cannot be used together")
+	}
+	if *playURL != "" {
+		if _, err := airplay.ParsePlaybackURL(*playURL); err != nil {
+			log.Fatal(err)
+		}
+		if *daemonize || *videoSource != "" || *testMode || *noAudio || *noVideo ||
+			*x11WindowID != "" || *x11WindowName != "" {
+			log.Fatal("-play-url requires a direct playback session and cannot be combined with capture options")
+		}
 	}
 	if *videoSource != "" {
 		if !airplay.HasInProcessGStreamer() {
@@ -332,7 +342,10 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	if advertisement != nil && (*noVideo || advertisement.UsesAudioOnly()) {
+	if *playURL != "" && advertisement != nil && advertisement.RAOPOnly {
+		log.Fatal("the selected receiver only advertises classic RAOP audio")
+	}
+	if advertisement != nil && (*noVideo || (*playURL == "" && advertisement.UsesAudioOnly())) {
 		runAudioOnly(*advertisement)
 		return
 	}
@@ -360,7 +373,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("get info failed: %v", err)
 	}
-	if device, audioOnly := client.AudioOnlyEndpoint(); audioOnly {
+	if device, audioOnly := client.AudioOnlyEndpoint(); audioOnly && *playURL == "" {
 		if advertisement != nil && advertisement.DeviceID != "" {
 			device.DeviceID = advertisement.DeviceID
 		}
@@ -564,6 +577,12 @@ func main() {
 		pairFresh()
 	}
 	log.Println("pairing complete")
+	if *playURL != "" {
+		if err := client.PlayURL(ctx, *playURL, portMin, portMax); err != nil && ctx.Err() == nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	// FairPlay setup — establishes fp-setup state and ekey/eiv used for the
 	// final encrypted mirror stream. Pair-verify and FairPlay are both needed
