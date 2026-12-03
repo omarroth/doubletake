@@ -1008,7 +1008,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	dbg("[SETUP] phase 1 (control): preparing media session")
 	controlPlist := setupRequest.controlPlist()
 	if policy.fairPlayOnSessionRoot() {
-		addFairPlayRootFields(controlPlist, c.FpEkey, c.fpIV, true)
+		c.addFairPlayRootFields(controlPlist)
 	}
 	controlResp, controlHeaders, receivedAt, err := sendSetup(audioURI, "control", controlPlist)
 	videoPrepared := false
@@ -1223,7 +1223,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		// session and therefore carries the session's FairPlay root material. Once
 		// a session exists, later stream SETUPs contain only their descriptors.
 		if !sessionFirstSetup && policy.fairPlayOnSessionRoot() {
-			if !addFairPlayRootFields(request, c.FpEkey, c.fpIV, true) && audioMode == mediaSecurityLegacyAES {
+			if !c.addFairPlayRootFields(request) && audioMode == mediaSecurityLegacyAES {
 				dbg("[SETUP] WARNING: no FairPlay ekey/eiv — audio will likely not work")
 			}
 		}
@@ -1632,16 +1632,18 @@ func addScreenAudioStreamFields(stream map[string]interface{}, key []byte, contr
 	}
 }
 
-func addFairPlayRootFields(request map[string]interface{}, ekey, eiv []byte, includeEncryptionType bool) bool {
-	if len(ekey) == 0 || len(eiv) == 0 {
+func (c *AirPlayClient) addFairPlayRootFields(request map[string]interface{}) bool {
+	if len(c.FpEkey) == 0 || len(c.fpIV) == 0 {
 		return false
 	}
-	request["ekey"] = ekey
-	request["eiv"] = eiv
-	if includeEncryptionType {
-		request["et"] = int64(32)
+	request["ekey"] = c.FpEkey
+	request["eiv"] = c.fpIV
+	et := c.fpEncryptionType
+	if et == 0 {
+		et = fairPlayETV3
 	}
-	dbg("[SETUP] FairPlay root fields: ekey=%d bytes, eiv=%d bytes", len(ekey), len(eiv))
+	request["et"] = int64(et)
+	dbg("[SETUP] FairPlay root fields: et=%d, ekey=%d bytes, eiv=%d bytes", et, len(c.FpEkey), len(c.fpIV))
 	return true
 }
 

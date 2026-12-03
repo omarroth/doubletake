@@ -81,6 +81,10 @@ identity check stops the connection; it never falls back to unauthenticated
 pairing. After resetting or replacing a receiver, use this option and enter
 the new on-screen code to establish its replacement identity.
 .TP
+.B \-fairplay-version \fI0|2|3\fR
+Select the FairPlay SAP version for mirroring. The default, 0, prefers
+version 3 when a receiver advertises both versions.
+.TP
 .B \-cred-backend \fIBACKEND\fR
 Credential storage backend: \fBfile\fR or \fBkeyring\fR (default: file)
 .TP

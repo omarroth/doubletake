@@ -391,6 +391,9 @@ type AirPlayClient struct {
 	fpM3     []byte // 164-byte FPLY-wrapped m3 (needed for ekey construction)
 	fpAesKey []byte // 16-byte raw aesKey from FairPlay key unwrap (IKM for HKDF)
 
+	fairPlayVersion  int // configured version preference for new SAP exchanges
+	fpEncryptionType int // wire ET of the completed SAP exchange
+
 	// Stream encryption key (from FP or pair-verify)
 	streamKey []byte
 	streamIV  []byte
@@ -581,6 +584,7 @@ func (c *AirPlayClient) reconnectMirrorControl(ctx context.Context) (err error) 
 	c.encWriteNonce, c.encReadNonce = 0, 0
 	c.streamKey, c.streamIV = nil, nil
 	c.fpKey, c.fpIV, c.FpEkey, c.fpM3, c.fpAesKey = nil, nil, nil, nil, nil
+	c.fpEncryptionType = 0
 	c.transientSetup = false
 	info, err := c.reopenMirrorControl(ctx)
 	if err != nil {

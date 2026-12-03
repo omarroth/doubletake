@@ -127,6 +127,7 @@ func main() {
 	credFile := flag.String("creds", airplay.DefaultCredentialsPath(), "Path to saved pairing credentials")
 	credBackend := flag.String("cred-backend", "file", "Credential storage backend: file or keyring (system keyring via Secret Service)")
 	forcePair := flag.Bool("pair", false, "Force new pairing even if credentials exist")
+	fairPlayVersion := flag.Int("fairplay-version", airplay.FairPlayAuto, "Mirroring FairPlay SAP version: 0 (auto), 2, or 3")
 	expectedDeviceID := flag.String("device-id", "", "Device ID of the receiver meant, e.g. from discovery. Its saved pairing applies even if the device at -target names itself differently, and such a device is refused")
 	fps := flag.Int("fps", 30, "Frames per second")
 	resolution := "max"
@@ -157,6 +158,11 @@ func main() {
 	}
 	if *noVideo && *noAudio {
 		log.Fatal("-no-video and -no-audio cannot be used together")
+	}
+	switch *fairPlayVersion {
+	case airplay.FairPlayAuto, airplay.FairPlayV2, airplay.FairPlayV3:
+	default:
+		log.Fatal("invalid -fairplay-version: use 0, 2, or 3")
 	}
 	if *playURL != "" {
 		if _, err := airplay.ParsePlaybackURL(*playURL); err != nil {
@@ -249,6 +255,7 @@ func main() {
 			HWAccel:      *hwaccel,
 			VideoCodec:   airplay.VideoCodec(*videoCodec),
 			MirrorNTP:    *mirrorTiming == "ntp",
+			FPVersion:    *fairPlayVersion,
 			Debug:        *debug,
 			TestMode:     *testMode,
 			NoAudio:      *noAudio,
@@ -354,13 +361,17 @@ func main() {
 		fmt.Printf("selected: %s (%s)\n", advertisement.Name, net.JoinHostPort(advertisement.IP, strconv.Itoa(advertisement.Port)))
 	}
 	newClient := func() *airplay.AirPlayClient {
+		var next *airplay.AirPlayClient
 		if advertisement != nil {
 			device := *advertisement
 			device.IP = addr
 			device.Port = *port
-			return airplay.NewAirPlayClientForDevice(device)
+			next = airplay.NewAirPlayClientForDevice(device)
+		} else {
+			next = airplay.NewAirPlayClient(addr, *port)
 		}
-		return airplay.NewAirPlayClient(addr, *port)
+		next.SetFairPlayVersion(*fairPlayVersion)
+		return next
 	}
 	client := newClient()
 	client.SetPassword(credential)
@@ -589,7 +600,7 @@ func main() {
 	// for compatibility with the normal modern flow.
 	if client.FpEkey == nil {
 		if err := client.FairPlaySetup(ctx); err != nil {
-			if !errors.Is(err, airplay.ErrFairPlayUnsupported) {
+			if *fairPlayVersion != airplay.FairPlayAuto || !errors.Is(err, airplay.ErrFairPlayUnsupported) {
 				log.Fatalf("FairPlay setup failed: %v", err)
 			}
 			log.Printf("FairPlay SAP unsupported (%v); continuing with pair-verify DataStream setup", err)

@@ -7,14 +7,62 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"strconv"
+	"strings"
 )
 
 var ErrFairPlayUnsupported = errors.New("receiver does not support FairPlay SAP")
 
-// The in-tree FPSAP implementation implements the encryption type used by
-// Apple's current screen-mirroring path. Do not guess another selector after a
-// receiver rejection: different selectors require different SAP/key handling.
-const fairPlayEncryptionType = "32"
+const (
+	FairPlayAuto = 0
+	FairPlayV2   = 2
+	FairPlayV3   = 3
+	fairPlayETV2 = 8
+	fairPlayETV3 = 32
+)
+
+type fairPlaySenderSession interface {
+	message1() []byte
+	exchangeM3([]byte) ([]byte, error)
+	confirmM4([]byte) error
+	wrapKey([16]byte, io.Reader) ([72]byte, error)
+}
+
+// SetFairPlayVersion selects the SAP version for the next mirroring setup.
+// Auto prefers v3 when the receiver advertises both versions.
+func (c *AirPlayClient) SetFairPlayVersion(version int) {
+	c.fairPlayVersion = version
+}
+
+func (c *AirPlayClient) preferredFairPlayVersion() int {
+	if c.fairPlayVersion != FairPlayAuto {
+		return c.fairPlayVersion
+	}
+	var text string
+	if c.info != nil {
+		text = parseTXTWire(c.info.TXTAirPlay)["et"]
+	}
+	if text == "" && c.advertisement != nil {
+		text = c.advertisement.RawTXT["et"]
+		if text == "" && c.advertisement.RAOP != nil {
+			text = c.advertisement.RAOP.TXT["et"]
+		}
+	}
+	var v2, v3 bool
+	for entry := range strings.SplitSeq(text, ",") {
+		switch strings.TrimSpace(entry) {
+		case "3": // Advertised values are bit indices, so bit 3 is ET 8.
+			v2 = true
+		case "5":
+			v3 = true
+		}
+	}
+	if v2 && !v3 {
+		return FairPlayV2
+	}
+	return FairPlayV3
+}
 
 func mustDecodeHexFP(s string) []byte {
 	b, err := hex.DecodeString(s)
@@ -26,7 +74,8 @@ func mustDecodeHexFP(s string) []byte {
 
 // FairPlaySetup performs the complete FairPlay SAP handshake.
 func (c *AirPlayClient) FairPlaySetup(ctx context.Context) error {
-	if c.info != nil && !c.info.SupportsFairPlaySAP() {
+	version := c.preferredFairPlayVersion()
+	if version == FairPlayV3 && c.info != nil && !c.info.SupportsFairPlaySAP() {
 		return fmt.Errorf("%w: FPSAP feature bit is not advertised (features=0x%x)", ErrFairPlayUnsupported, c.info.Features)
 	}
 
@@ -34,17 +83,29 @@ func (c *AirPlayClient) FairPlaySetup(ctx context.Context) error {
 
 	// Keep one opaque FPSAP context for m1, m3, and encrypted-key creation for
 	// the lifetime of this authentication attempt.
-	fpsap, err := newFPSAPSession(rand.Reader)
+	var fpsap fairPlaySenderSession
+	var err error
+	var encryptionType int
+	switch version {
+	case FairPlayV2:
+		encryptionType = fairPlayETV2
+		fpsap, err = newFPSAPV2Session(rand.Reader, 0)
+	case FairPlayV3:
+		encryptionType = fairPlayETV3
+		fpsap, err = newFPSAPSession(rand.Reader)
+	default:
+		return fmt.Errorf("unsupported FairPlay version %d", version)
+	}
 	if err != nil {
 		return fmt.Errorf("initialize FPSAP session: %w", err)
 	}
+	headers := map[string]string{"X-Apple-ET": strconv.Itoa(encryptionType)}
 
 	// Phase 1: Send m1, receive m2
 	m1 := fpsap.message1()
 
 	dbg("[FP] posting m1 (%d bytes) to /fp-setup", len(m1))
-	m2, err := c.httpRequest("POST", "/fp-setup", "application/octet-stream", m1,
-		map[string]string{"X-Apple-ET": fairPlayEncryptionType})
+	m2, err := c.httpRequest("POST", "/fp-setup", "application/octet-stream", m1, headers)
 	if err != nil {
 		var statusErr *HTTPStatusError
 		if errors.As(err, &statusErr) && statusErr.StatusCode == 404 {
@@ -65,8 +126,7 @@ func (c *AirPlayClient) FairPlaySetup(ctx context.Context) error {
 	dbg("[FP] m3 (%d bytes) first 32: %02x", len(m3), m3[:min(32, len(m3))])
 
 	dbg("[FP] posting m3 (%d bytes) to /fp-setup", len(m3))
-	m4, err := c.httpRequest("POST", "/fp-setup", "application/octet-stream", m3,
-		map[string]string{"X-Apple-ET": fairPlayEncryptionType})
+	m4, err := c.httpRequest("POST", "/fp-setup", "application/octet-stream", m3, headers)
 	if err != nil {
 		var statusErr *HTTPStatusError
 		if errors.As(err, &statusErr) && statusErr.StatusCode == 404 {
@@ -103,6 +163,7 @@ func (c *AirPlayClient) FairPlaySetup(ctx context.Context) error {
 		return fmt.Errorf("wrap FairPlay audio key: %w", err)
 	}
 	c.FpEkey = ekey[:]
+	c.fpEncryptionType = encryptionType
 	dbg("[FP] ekey chunk1 [16:32]: %02x", ekey[16:32])
 	dbg("[FP] ekey key length [32:36]: %d", 16)
 	dbg("[FP] ekey chunk2 [56:72]: %02x", ekey[56:72])

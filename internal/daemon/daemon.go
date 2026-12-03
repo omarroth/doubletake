@@ -129,6 +129,7 @@ type Config struct {
 	HWAccel      string
 	VideoCodec   airplay.VideoCodec
 	MirrorNTP    bool
+	FPVersion    int
 	Debug        bool
 	TestMode     bool
 	NoAudio      bool
@@ -1111,6 +1112,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 		if next == nil {
 			next = airplay.NewAirPlayClient(target, port)
 		}
+		next.SetFairPlayVersion(d.cfg.FPVersion)
 		next.SetPassword(credential)
 		if err := next.Connect(ctx); err != nil {
 			return nil, nil, err
@@ -1420,7 +1422,7 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 
 	// FairPlay setup
 	if err := client.FairPlaySetup(ctx); err != nil {
-		if !errors.Is(err, airplay.ErrFairPlayUnsupported) {
+		if d.cfg.FPVersion != airplay.FairPlayAuto || !errors.Is(err, airplay.ErrFairPlayUnsupported) {
 			removeStream(fmt.Sprintf("FairPlay setup failed: %v", err))
 			return
 		}
