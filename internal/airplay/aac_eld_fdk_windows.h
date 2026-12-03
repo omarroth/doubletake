@@ -13,6 +13,7 @@ typedef unsigned int AACENC_PARAM;
 
 enum {
     AACENC_OK = 0,
+    AACENC_INVALID_CONFIG = 0x0023,
     AACENC_INIT_ERROR = 0x0040,
     AACENC_AOT = 0x0100,
     AACENC_BITRATE = 0x0101,

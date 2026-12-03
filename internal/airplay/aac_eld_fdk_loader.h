@@ -53,7 +53,10 @@ static AACENC_ERROR doubletake_eld_open(HANDLE_AACENCODER *enc) {
     if ((err = dt_aac.set_param(*enc, AACENC_CHANNELORDER, 1)) != AACENC_OK) return err;
     if ((err = dt_aac.set_param(*enc, AACENC_BITRATE, 256000)) != AACENC_OK) return err;
     if ((err = dt_aac.set_param(*enc, AACENC_TRANSMUX, TT_MP4_RAW)) != AACENC_OK) return err;
-    if ((err = dt_aac.set_param(*enc, AACENC_SBR_MODE, 0)) != AACENC_OK) return err;
+    // Builds without SBR can reject this setting even when disabling it.
+    // Keep the explicit setting on full builds and still require encoder init.
+    err = dt_aac.set_param(*enc, AACENC_SBR_MODE, 0);
+    if (err != AACENC_OK && err != AACENC_INVALID_CONFIG) return err;
     if ((err = dt_aac.set_param(*enc, AACENC_GRANULE_LENGTH, 480)) != AACENC_OK) return err;
     return dt_aac.encode(*enc, NULL, NULL, NULL, NULL);
 }
