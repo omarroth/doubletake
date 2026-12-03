@@ -66,7 +66,7 @@ func newEventChannel(conn net.Conn, encrypted bool, sharedSecret []byte) (*event
 	return channel, nil
 }
 
-func (c *AirPlayClient) connectEventChannel(ctx context.Context, port int, clock *mediaClock) (net.Conn, error) {
+func (c *AirPlayClient) connectEventChannel(ctx context.Context, port int, clock *mediaClock, keyFrames chan<- struct{}) (net.Conn, error) {
 	if port <= 0 {
 		return nil, nil
 	}
@@ -75,7 +75,7 @@ func (c *AirPlayClient) connectEventChannel(ctx context.Context, port int, clock
 		return nil, err
 	}
 	go func() {
-		if err := serveEventChannel(ctx, channel, clock); err != nil {
+		if err := serveEventChannel(ctx, channel, clock, keyFrames); err != nil {
 			dbg("[EVENT] channel failed: %v", err)
 			_ = channel.conn.Close()
 		}
@@ -274,12 +274,8 @@ func readEventLine(reader *bufio.Reader, limit int) (string, int, error) {
 	return string(data[:len(data)-2]), len(data), nil
 }
 
-// handleEventRequest applies the only receiver command that affects the media
-// clock. AirPlayReceiver sends this as a binary plist containing
-// {type: "updateTimingPeerInfo", value: <timingPeerInfo>} after asynchronous
-// PTP setup or a timing-peer change.
-func handleEventRequest(request eventRequest, clock *mediaClock, receivedAt time.Time) error {
-	if clock == nil || request.method != "POST" || request.path != "/command" || len(request.body) == 0 {
+func handleEventRequest(request eventRequest, clock *mediaClock, keyFrames chan<- struct{}, receivedAt time.Time) error {
+	if (clock == nil && keyFrames == nil) || request.method != "POST" || request.path != "/command" || len(request.body) == 0 {
 		return nil
 	}
 	mediaType, _, _ := strings.Cut(request.contentType, ";")
@@ -292,22 +288,31 @@ func handleEventRequest(request eventRequest, clock *mediaClock, receivedAt time
 		return fmt.Errorf("decode event command: %w", err)
 	}
 	commandType, _ := command["type"].(string)
-	if commandType != "updateTimingPeerInfo" {
-		return nil
+	switch commandType {
+	case "forceKeyFrame":
+		select {
+		case keyFrames <- struct{}{}:
+		default:
+		}
+	case "updateTimingPeerInfo":
+		if clock == nil {
+			return nil
+		}
+		peer, ok := command["value"].(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("updateTimingPeerInfo omitted value dictionary")
+		}
+		return clock.updateTimingPeerInfo(peer, receivedAt)
 	}
-	peer, ok := command["value"].(map[string]interface{})
-	if !ok {
-		return fmt.Errorf("updateTimingPeerInfo omitted value dictionary")
-	}
-	return clock.updateTimingPeerInfo(peer, receivedAt)
+	return nil
 }
 
 // serveEventChannel acknowledges receiver-to-sender commands until teardown.
 // Command decoding is deliberately best-effort: Apple receivers expect a 200
 // acknowledgement even when a command is irrelevant to this sender.
-func serveEventChannel(ctx context.Context, channel *eventChannel, clock *mediaClock) error {
+func serveEventChannel(ctx context.Context, channel *eventChannel, clock *mediaClock, keyFrames chan<- struct{}) error {
 	return serveEventRequests(ctx, channel, func(request eventRequest, receivedAt time.Time) error {
-		return handleEventRequest(request, clock, receivedAt)
+		return handleEventRequest(request, clock, keyFrames, receivedAt)
 	})
 }
 

@@ -130,6 +130,10 @@ type ScreenCapture struct {
 	streamOnly bool
 	finite     bool // media input can end normally and must drain buffered output
 	mediaAudio *mediaAudioPlayback
+
+	requestSourceKeyFrame func() error
+	keyFrameMu            sync.Mutex
+	lastKeyFrameRequest   time.Time
 }
 
 type pipeWirePortalSession interface {
@@ -1967,9 +1971,19 @@ func (sc *ScreenCapture) RequestKeyFrame() error {
 	if sc == nil {
 		return fmt.Errorf("video capture is nil")
 	}
+	if sc.requestSourceKeyFrame != nil {
+		return sc.requestSourceKeyFrame()
+	}
 	if sc.runtime == nil {
 		return fmt.Errorf("this capture has no controllable video pipeline")
 	}
+	sc.keyFrameMu.Lock()
+	defer sc.keyFrameMu.Unlock()
+	// Coalesce requests from multiple receivers sharing the encoder.
+	if time.Since(sc.lastKeyFrameRequest) < 250*time.Millisecond {
+		return nil
+	}
+	sc.lastKeyFrameRequest = time.Now()
 	return sc.runtime.requestKeyFrame()
 }
 

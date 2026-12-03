@@ -178,7 +178,7 @@ func (r *AppleTVRemote) setup(ctx context.Context) error {
 	if session.EventPort < 1 || session.EventPort > 65535 {
 		return fmt.Errorf("invalid remote event port %d", session.EventPort)
 	}
-	r.event, err = r.client.connectEventChannel(ctx, session.EventPort, nil)
+	r.event, err = r.client.connectEventChannel(ctx, session.EventPort, nil, nil)
 	if err != nil {
 		return err
 	}

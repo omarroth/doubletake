@@ -342,7 +342,7 @@ func (events *urlPlaybackEvents) finish(err error) {
 
 func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	if p.event != nil {
-		go func() { _ = serveEventChannel(ctx, p.event, nil) }()
+		go func() { _ = serveEventChannel(ctx, p.event, nil, nil) }()
 		if _, _, err := p.client.rtspRequest("RECORD", p.uri, "", nil, p.headers); err != nil {
 			return fmt.Errorf("URL playback RECORD: %w", err)
 		}

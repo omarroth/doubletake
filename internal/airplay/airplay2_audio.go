@@ -177,7 +177,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		go sendNTPTimingProbesWithClock(timingCtx, timing, client.sessionPeerHost(), timingPort, nowNTP)
 	}
 	if eventPort := plistInt(session["eventPort"]); eventPort > 0 && eventPort <= 65535 {
-		event, err = client.connectEventChannel(timingCtx, eventPort, nil)
+		event, err = client.connectEventChannel(timingCtx, eventPort, nil, nil)
 		if err != nil {
 			return nil, err
 		}

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
@@ -424,6 +425,7 @@ type MirrorSession struct {
 	frameClockNow      func() time.Time
 	timingProtocol     string
 	mediaClock         *mediaClock
+	keyFrameRequests   <-chan struct{}
 
 	// Audio
 	audioStream           *AudioStream
@@ -945,6 +947,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		return nil
 	}
 
+	keyFrameRequests := make(chan struct{}, 1)
 	connectEvent := func() error {
 		if receiverEventConn != nil {
 			return nil
@@ -957,7 +960,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		}
 		attemptedEventPort = receiverEventPort
 		var err error
-		receiverEventConn, err = c.connectEventChannel(sessionCtx, receiverEventPort, clock)
+		receiverEventConn, err = c.connectEventChannel(sessionCtx, receiverEventPort, clock, keyFrameRequests)
 		if err != nil {
 			return fmt.Errorf("connect receiver event channel: %w", err)
 		}
@@ -1482,6 +1485,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		timestampBias:         latencies.video,
 		timingProtocol:        timingProtocol,
 		mediaClock:            clock,
+		keyFrameRequests:      keyFrameRequests,
 	}
 
 	// Video and audio use the same negotiated media key holder, independently
@@ -1742,6 +1746,28 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 	}
 
 	packetizer := mirrorVideoPacketizer{codec: codec}
+	var resendConfig atomic.Bool
+	if s.keyFrameRequests != nil {
+		done := make(chan struct{})
+		defer close(done)
+		// A static screen may leave the capture read blocked. Apply requests
+		// to the encoder even when there is no new access unit to consume.
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-done:
+					return
+				case <-s.keyFrameRequests:
+					resendConfig.Store(true)
+					if err := capture.RequestKeyFrame(); err != nil {
+						dbg("[STREAM] receiver requested a keyframe: %v", err)
+					}
+				}
+			}
+		}()
+	}
 	frameCount := 0
 	var lastMediaPTS time.Time
 	var lastProgress time.Time
@@ -1761,7 +1787,7 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 				if !ok {
 					return fmt.Errorf("map %s capture PTS %v to receiver clock", codec, unit.PTS)
 				}
-				if frame.keyframe && packetizer.needsConfiguration() {
+				if frame.keyframe && (resendConfig.Swap(false) || packetizer.needsConfiguration()) {
 					config, width, height, err := packetizer.configuration()
 					if err != nil {
 						return err

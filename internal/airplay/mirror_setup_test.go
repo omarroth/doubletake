@@ -1382,6 +1382,50 @@ func testFloat64(value float64) *float64 {
 	return &value
 }
 
+type idleKeyFrameFixture struct {
+	ctx     context.Context
+	waiting chan struct{}
+}
+
+func (f idleKeyFrameFixture) ReadVideoAccessUnit() (VideoAccessUnit, error) {
+	close(f.waiting)
+	<-f.ctx.Done()
+	return VideoAccessUnit{}, io.EOF
+}
+
+func TestMirrorKeyFrameRequestWhileWaitingForCapture(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	keyFrames := make(chan struct{}, 1)
+	session := &MirrorSession{keyFrameRequests: keyFrames}
+	requested := make(chan struct{}, 1)
+	waiting := make(chan struct{})
+	capture := &ScreenCapture{
+		frames: idleKeyFrameFixture{ctx: ctx, waiting: waiting},
+		requestSourceKeyFrame: func() error {
+			requested <- struct{}{}
+			return nil
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- session.StreamFrames(ctx, capture, 0) }()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("capture did not start")
+	}
+	keyFrames <- struct{}{}
+	select {
+	case <-requested:
+	case <-ctx.Done():
+		t.Fatal("encoder did not receive the keyframe request while capture was idle")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("stream ended with %v", err)
+	}
+}
+
 func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase) {
 	skipRecord, noAudio := test.skipRecord, test.noAudio
 	eventListener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1752,6 +1796,11 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 	session, err := client.SetupMirror(ctx, StreamConfig{FPS: 30, NoAudio: noAudio})
 	if err != nil {
 		t.Fatalf("SetupMirror(noAudio=%v): %v", noAudio, err)
+	}
+	select {
+	case <-session.keyFrameRequests:
+	case <-ctx.Done():
+		t.Fatal("receiver keyframe request did not reach the mirroring session")
 	}
 	if !session.HasAudio() {
 		t.Fatalf("noAudio=%v: expected the negotiated audio stream state to survive setup", noAudio)
