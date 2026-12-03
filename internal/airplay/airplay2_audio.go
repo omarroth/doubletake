@@ -17,8 +17,7 @@ const featureUnifiedMedia uint = 38
 
 var errAudioPTPUnavailable = errors.New("AirPlay 2 media PTP clock unavailable")
 
-// OpenAirPlay2Audio opens encrypted realtime audio (stream type 96),
-// preferring PTP on receivers that advertise it.
+// OpenAirPlay2Audio opens the realtime or buffered AirPlay 2 audio transport.
 func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig, store *CredentialStore, expectedID string) (*AudioOnlySession, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -39,6 +38,16 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	info, err := client.GetInfo()
 	if err != nil {
 		return nil, fmt.Errorf("AirPlay 2 audio /info: %w", err)
+	}
+	var format bufferedAudioFormat
+	if cfg.Buffered {
+		format, err = selectBufferedAudioFormat(info)
+		if err != nil {
+			return nil, err
+		}
+		if !info.HasFeature(featurePTP) || !supportsPTPSourceVersion(info.SourceVersion) {
+			return nil, errors.New("buffered AirPlay 2 audio requires a receiver that supports PTP")
+		}
 	}
 	if expectedID == "" {
 		expectedID = device.DeviceID
@@ -88,6 +97,9 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		clock, releaseClock, err = pool.acquire(peer.AddrPort().Addr().Unmap())
 		switch {
 		case errors.Is(err, errAudioPTPUnavailable):
+			if cfg.Buffered {
+				return nil, fmt.Errorf("buffered AirPlay 2 audio requires PTP: %w", err)
+			}
 			// No timing has been negotiated yet, so use the authenticated session for NTP.
 			ptpBindErr = err
 			log.Printf("[AUDIO] %v, trying AirPlay 2 with NTP", err)
@@ -103,11 +115,19 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		}
 	}
 
-	ports, err := allocateConsecutiveUDPPortsInRange(3, cfg.PortMin, cfg.PortMax)
+	portCount := 3
+	if cfg.Buffered {
+		portCount = 1 // The buffered sender opens TCP to the receiver for media.
+	}
+	ports, err := allocateConsecutiveUDPPortsInRange(portCount, cfg.PortMin, cfg.PortMax)
 	if err != nil {
 		return nil, err
 	}
-	timing, control, data := ports[0], ports[1], ports[2]
+	control := ports[0]
+	var timing, data net.PacketConn
+	if !cfg.Buffered {
+		timing, control, data = ports[0], ports[1], ports[2]
+	}
 	timingCtx, stopTiming := context.WithCancel(context.Background())
 	timingDone := make(chan struct{})
 	var event net.Conn
@@ -118,7 +138,9 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 			respondToNTPTiming(timingCtx, timing, nowNTP, peer.IP)
 		}()
 	} else {
-		_ = timing.Close()
+		if timing != nil {
+			_ = timing.Close()
+		}
 		close(timingDone)
 	}
 	defer func() {
@@ -193,6 +215,57 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	if lead <= 0 {
 		lead = DefaultRAOPPlayoutLatency
 	}
+	var stream *AudioStream
+	var buffered *bufferedAudioStream
+	if cfg.Buffered {
+		buffered, err = client.setupBufferedAudio(ctx, uri, clock, format, lead, control, streamKey, sessionID, initialRTP, initialSeq)
+		if err == nil {
+			defer func() {
+				if !ready {
+					buffered.close()
+				}
+			}()
+		}
+	} else {
+		stream, err = client.setupRealtimeAudio(uri, lead, control, data, streamKey, sessionID, clock != nil, ptpBindErr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if clock != nil {
+		body, err := plist.Marshal([]string{peer.IP.String(), local.IP.String()}, plist.BinaryFormat)
+		if err != nil {
+			return nil, err
+		}
+		if _, _, err := client.rtspRequest("SETPEERS", uri, "application/x-apple-binary-plist", body, nil); err != nil {
+			return nil, fmt.Errorf("AirPlay 2 audio SETPEERS: %w", err)
+		}
+		lockCtx, cancelLock := context.WithTimeout(ctx, 6*time.Second)
+		defer cancelLock()
+		if err := clock.WaitPeerReady(lockCtx, peer.AddrPort().Addr().Unmap()); err != nil {
+			return nil, err
+		}
+	}
+	if !stopSetup() {
+		return nil, ctx.Err()
+	}
+	ready = true
+	sessionType := "realtime"
+	if cfg.Buffered {
+		sessionType = "buffered"
+	}
+	dbg("[AUDIO] AirPlay 2 %s media negotiated with %s timing", sessionType, timingProtocol)
+	return &AudioOnlySession{
+		client: client, stream: stream, buffered: buffered, timing: timing, event: event, uri: uri, airPlay2: true, releaseClock: releaseClock,
+		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: !cfg.Buffered,
+		playback: audioPlayback{
+			now: time.Now, timingProtocol: timingProtocol, clockAt: clockAt,
+			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,
+		},
+	}, nil
+}
+
+func (client *AirPlayClient) setupRealtimeAudio(uri string, lead time.Duration, control, data net.PacketConn, streamKey []byte, sessionID uint32, ptp bool, ptpBindErr error) (*AudioStream, error) {
 	samples := durationToAudioSamples(lead)
 	if samples <= 0 || samples > 1<<31-1 {
 		return nil, fmt.Errorf("invalid realtime audio lead %v", lead)
@@ -234,35 +307,11 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	stream.announceFlags = 7
 	stream.directPlayout = true
 	stream.markFirstPacket = true
-	if clock != nil {
+	if ptp {
 		stream.ssrc = 0
 		stream.announceFlags = 6
-		body, err := plist.Marshal([]string{peer.IP.String(), local.IP.String()}, plist.BinaryFormat)
-		if err != nil {
-			return nil, err
-		}
-		if _, _, err := client.rtspRequest("SETPEERS", uri, "application/x-apple-binary-plist", body, nil); err != nil {
-			return nil, fmt.Errorf("AirPlay 2 audio SETPEERS: %w", err)
-		}
-		lockCtx, cancelLock := context.WithTimeout(ctx, 6*time.Second)
-		defer cancelLock()
-		if err := clock.WaitPeerReady(lockCtx, peer.AddrPort().Addr().Unmap()); err != nil {
-			return nil, err
-		}
 	}
-	dbg("[AUDIO] AirPlay 2 realtime media negotiated with %s timing", timingProtocol)
-	if !stopSetup() {
-		return nil, ctx.Err()
-	}
-	ready = true
-	return &AudioOnlySession{
-		client: client, stream: stream, timing: timing, event: event, uri: uri, airPlay2: true, releaseClock: releaseClock,
-		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: true,
-		playback: audioPlayback{
-			now: time.Now, timingProtocol: timingProtocol, clockAt: clockAt,
-			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,
-		},
-	}, nil
+	return stream, nil
 }
 
 func (c *AirPlayClient) setupDirectAudio(uri string, request map[string]any, ptpBindErr error) (map[string]any, error) {
@@ -333,6 +382,12 @@ func (c *AirPlayClient) AudioOnlyEndpoint() (AirPlayDevice, bool) {
 }
 
 func OpenAudioOnly(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig, store *CredentialStore, expectedID string) (*AudioOnlySession, error) {
+	if cfg.Buffered {
+		if !device.SupportsAirPlay2Audio() {
+			return nil, errors.New("receiver does not advertise AirPlay 2 audio for buffered playback")
+		}
+		return OpenAirPlay2Audio(ctx, device, cfg, store, expectedID)
+	}
 	if device.SupportsAirPlay2Audio() {
 		session, err := OpenAirPlay2Audio(ctx, device, cfg, store, expectedID)
 		if !errors.Is(err, errAudioPTPUnavailable) || device.RAOP == nil {

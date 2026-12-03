@@ -599,18 +599,18 @@ func (ac *AudioCapture) stop() {
 // interleaved S16LE PCM data. This is the simplest ALAC encoding mode —
 // the frame contains raw samples with a minimal bit-level header.
 //
-// ALAC verbatim frame format (stereo, 16-bit):
+// ALAC verbatim frame format (stereo, 16- or 24-bit):
 //
 //	tag(3)            = 1 (TYPE_CPE for stereo)
 //	elementInstance(4)= 0
 //	unused(12)        = 0
 //	hasSize(1)        = 1 (include the packet's 32-bit sample count)
-//	extraBytes(2)     = 0 (16-bit, no shift)
+//	extraBytes(2)     = 0 (no shifted bytes)
 //	verbatim(1)       = 1
 //	numSamples(32)    = frameSize
 //	for each sample:
-//	    left(16)      = big-endian signed 16-bit
-//	    right(16)     = big-endian signed 16-bit
+//	    left          = signed sample, most significant bit first
+//	    right         = signed sample, most significant bit first
 //	endTag(3)         = 7 (TYPE_END)
 func encodeALACVerbatim(out, pcm []byte, frameSize, channels, bitDepth int) int {
 	// Bit-level writer using a byte buffer
@@ -627,17 +627,20 @@ func encodeALACVerbatim(out, pcm []byte, frameSize, channels, bitDepth int) int 
 	bw.write(0, 12) // unused
 
 	bw.write(1, 1) // hasSize = 1
-	bw.write(0, 2) // extraBytes = 0 (16-bit)
+	bw.write(0, 2) // No shifted bytes.
 	bw.write(1, 1) // verbatim = 1
 
 	bw.write(uint32(frameSize), 32) // numSamples
 
-	// Write raw samples: S16LE PCM → big-endian 16-bit
+	// Write packed little-endian PCM in ALAC's most-significant-bit order.
+	sampleBytes := bitDepth / 8
 	for i := 0; i < frameSize*channels; i++ {
-		off := i * 2
-		// Read S16LE sample
-		sample := uint16(pcm[off]) | uint16(pcm[off+1])<<8
-		bw.write(uint32(sample), uint32(bitDepth))
+		off := i * sampleBytes
+		sample := uint32(pcm[off]) | uint32(pcm[off+1])<<8
+		if sampleBytes == 3 {
+			sample |= uint32(pcm[off+2]) << 16
+		}
+		bw.write(sample, uint32(bitDepth))
 	}
 
 	// End tag

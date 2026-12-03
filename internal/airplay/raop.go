@@ -27,6 +27,7 @@ type AudioOnlyConfig struct {
 	Password         string
 	PortMin, PortMax int
 	PlayoutLatency   time.Duration // zero uses the application override or media-audio default
+	Buffered         bool          // AirPlay 2 buffered audio for a decoded media source
 	ptpPool          *ptpClockPool
 }
 
@@ -34,6 +35,7 @@ type AudioOnlyConfig struct {
 type AudioOnlySession struct {
 	client   *AirPlayClient
 	stream   *AudioStream
+	buffered *bufferedAudioStream
 	timing   net.PacketConn
 	event    net.Conn
 	airPlay2 bool
@@ -345,6 +347,9 @@ func wrapRAOPAESKey(key []byte) ([]byte, error) {
 
 // PlayoutLatency reports the negotiated capture-to-playout lead.
 func (s *AudioOnlySession) PlayoutLatency() time.Duration {
+	if s.buffered != nil {
+		return s.buffered.lead
+	}
 	return audioLatencyDuration(s.stream.currentLatencySamples())
 }
 
@@ -354,35 +359,47 @@ func (s *AudioOnlySession) PlayoutTransport() (transport, clock string) {
 	if s.airPlay2 {
 		transport = "airplay2-audio"
 	}
+	if s.buffered != nil {
+		transport = "airplay2-buffered-audio"
+	}
 	return transport, s.playback.timingProtocol
 }
 
 // Stream consumes one ALAC tap. Joining another session on the same timestamped
 // capture keeps both mappings aligned at capture PTS plus the common lead.
 func (s *AudioOnlySession) Stream(ctx context.Context, capture *AudioCapture) error {
+	if s.stream == nil {
+		return errors.New("realtime capture requires a realtime audio session")
+	}
 	if capture.codec != AudioCodecALAC {
 		return errors.New("direct audio requires an ALAC audio capture")
 	}
+	return s.runAudioStream(ctx, capture.Stop, capture.outputVolume, func(ctx context.Context) error {
+		return s.stream.play(ctx, capture, s.playback)
+	})
+}
+
+func (s *AudioOnlySession) runAudioStream(ctx context.Context, stopMedia func(), volume *capturedOutputVolume, play func(context.Context) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stopCapture := context.AfterFunc(ctx, capture.Stop)
+	stopCapture := context.AfterFunc(ctx, stopMedia)
 	defer stopCapture()
 	var volumeTicks <-chan time.Time
 	updateVolume := func() {
-		if volume, ok := capture.outputVolume.read(ctx); ok {
-			if err := s.matchOutputVolume(volume); err != nil && ctx.Err() == nil {
+		if db, ok := volume.read(ctx); ok {
+			if err := s.matchOutputVolume(db); err != nil && ctx.Err() == nil {
 				dbg("[AUDIO] matching receiver volume: %v", err)
 			}
 		}
 	}
-	if s.canMatchVolume && capture.outputVolume != nil {
+	if s.canMatchVolume && volume != nil {
 		updateVolume()
 		volumeTicker := time.NewTicker(volumeSampleInterval)
 		defer volumeTicker.Stop()
 		volumeTicks = volumeTicker.C
 	}
 	mediaDone := make(chan error, 1)
-	go func() { mediaDone <- s.stream.play(ctx, capture, s.playback) }()
+	go func() { mediaDone <- play(ctx) }()
 	interval := 20 * time.Second
 	if s.airPlay2 {
 		interval = 2 * time.Second
@@ -394,7 +411,7 @@ func (s *AudioOnlySession) Stream(ctx context.Context, capture *AudioCapture) er
 		case err := <-mediaDone:
 			return err
 		case <-ctx.Done():
-			capture.Stop()
+			stopMedia()
 			<-mediaDone
 			return ctx.Err()
 		case <-volumeTicks:
@@ -406,7 +423,7 @@ func (s *AudioOnlySession) Stream(ctx context.Context, capture *AudioCapture) er
 			}
 			if _, err := s.request(method, uri, "", nil); err != nil {
 				cancel()
-				capture.Stop()
+				stopMedia()
 				<-mediaDone
 				return fmt.Errorf("audio session keepalive: %w", err)
 			}
@@ -500,12 +517,18 @@ func (s *AudioOnlySession) SetReceiverVolume(db float64) error {
 func (s *AudioOnlySession) Close() error {
 	s.closeOnce.Do(func() {
 		s.stopTiming()
-		_ = s.timing.Close()
+		if s.timing != nil {
+			_ = s.timing.Close()
+		}
 		<-s.timingDone
 		if s.event != nil {
 			_ = s.event.Close()
 		}
-		s.stream.Close()
+		if s.buffered != nil {
+			s.buffered.close()
+		} else {
+			s.stream.Close()
+		}
 		_, s.closeErr = s.request("TEARDOWN", s.uri, "", nil)
 		_ = s.client.Close()
 		if s.releaseClock != nil {

@@ -49,7 +49,7 @@ Daemon mode with multi-target streaming control via
 .TP
 .B \-target \fIADDRESS\fR
 Connect to a specific AirPlay receiver by IP address or hostname.
-With \fB\-no-video\fR, use mDNS to look up its advertised audio endpoint. An IPv6 link-local literal
+For desktop audio with \fB\-no-video\fR, use mDNS to look up its advertised audio endpoint. An IPv6 link-local literal
 requires an interface suffix such as fe80::1234%eth0.
 .TP
 .B \-device-id \fIID\fR
@@ -134,7 +134,9 @@ Requires a GStreamer-enabled sender.
 Use \fB\-video-source \-\fR with \fB\-target\fR to
 read a streamable container from standard input. Pair first if an interactive
 PIN is required. Playback stops at the end of input. Use \fB\-no-audio\fR
-for video only.
+for video only. Combine \fB\-no-video\fR and \fB\-video-source\fR for
+buffered audio playback on a receiver that advertises AirPlay 2 buffered ALAC
+and PTP. The sender needs permission to bind UDP ports 319 and 320.
 For daemon mode, use \fBdoubletake ctl play\fR.
 .TP
 .B \-no-audio
@@ -142,7 +144,7 @@ Disable audio for video-only mirroring. Audio-only receivers require audio.
 .TP
 .B \-no-video
 Send audio using a supported classic RAOP or realtime AirPlay 2 endpoint.
-AirPlay 2 direct audio uses PTP or NTP according to receiver capabilities.
+Realtime AirPlay 2 uses PTP or NTP according to receiver capabilities.
 PTP audio sessions share one sender clock. In daemon mode this option applies
 to all connections. Incompatible with \fB\-no-audio\fR.
 .TP

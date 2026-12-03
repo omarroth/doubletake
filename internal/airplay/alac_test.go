@@ -443,8 +443,12 @@ func singleFrameALACCAF(frame []byte) []byte {
 }
 
 func multiFrameALACCAF(frames [][]byte) []byte {
-	// CAF metadata for the negotiated 44.1 kHz, stereo, 16-bit screen-audio
-	// format. Its configured frame length and each packet are both 352 samples.
+	return multiFrameALACCAFForFormat(frames, 44100, 16)
+}
+
+func multiFrameALACCAFForFormat(frames [][]byte, sampleRate, bitDepth int) []byte {
+	// CAF metadata for stereo ALAC. Its configured frame length and each
+	// packet are both 352 samples.
 	prefix, err := hex.DecodeString(
 		"6361666600010000" +
 			"64657363000000000000002040e5888000000000616c61630000000000000000000010000000000200000000" +
@@ -453,6 +457,9 @@ func multiFrameALACCAF(frames [][]byte) []byte {
 	if err != nil {
 		panic(err)
 	}
+	binary.BigEndian.PutUint64(prefix[20:28], math.Float64bits(float64(sampleRate)))
+	prefix[len(prefix)-19] = byte(bitDepth)
+	binary.BigEndian.PutUint32(prefix[len(prefix)-4:], uint32(sampleRate))
 
 	var caf bytes.Buffer
 	caf.Write(prefix)

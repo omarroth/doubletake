@@ -180,12 +180,12 @@ func main() {
 		if *daemonize {
 			log.Fatal("use doubletake ctl play SOURCE [target] with daemon mode")
 		}
-		if *noVideo || *testMode || *x11WindowID != "" || *x11WindowName != "" {
-			log.Fatal("-video-source requires video and cannot be combined with -test or an X11 window selector")
+		if *testMode || *x11WindowID != "" || *x11WindowName != "" {
+			log.Fatal("-video-source cannot be combined with -test or an X11 window selector")
 		}
 		if *videoSource == "-" {
 			if *target == "" {
-				log.Fatal("-video-source - requires -target because stdin carries video")
+				log.Fatal("-video-source - requires -target because stdin carries the media")
 			}
 		} else {
 			path, err := airplay.ResolveMediaSource(*videoSource)
@@ -297,7 +297,7 @@ func main() {
 	var advertisement *airplay.AirPlayDevice
 	if *target != "" {
 		addr = *target
-		if *noVideo {
+		if *noVideo && *videoSource == "" {
 			var requestedPort int
 			flag.Visit(func(f *flag.Flag) {
 				if f.Name == "port" {
@@ -326,9 +326,6 @@ func main() {
 	}
 
 	runAudioOnly := func(device airplay.AirPlayDevice) {
-		if *videoSource != "" {
-			log.Fatal("the selected receiver supports audio only")
-		}
 		if device.AudioOnlyPort() == 0 {
 			log.Fatalf("%s does not advertise a supported audio-only endpoint", device.Name)
 		}
@@ -344,8 +341,8 @@ func main() {
 		if err != nil {
 			log.Fatalf("failed to load credentials: %v", err)
 		}
-		config := airplay.AudioOnlyConfig{Password: credential, PortMin: portMin, PortMax: portMax}
-		if err := streamAudioOnly(ctx, device, config, *testMode, airplay.AudioSource(*audioSource), store, *expectedDeviceID); err != nil && ctx.Err() == nil {
+		config := airplay.AudioOnlyConfig{Password: credential, PortMin: portMin, PortMax: portMax, Buffered: *videoSource != ""}
+		if err := streamAudioOnly(ctx, device, config, *videoSource, *testMode, airplay.AudioSource(*audioSource), store, *expectedDeviceID); err != nil && ctx.Err() == nil {
 			log.Fatal(err)
 		}
 	}
@@ -387,7 +384,7 @@ func main() {
 	if *playURL != "" && !info.SupportsURLPlayback() {
 		log.Fatalf("%s does not advertise AirPlay URL playback", info.Name)
 	}
-	if device, audioOnly := client.AudioOnlyEndpoint(); audioOnly && *playURL == "" {
+	if device, audioOnly := client.AudioOnlyEndpoint(); (audioOnly || *noVideo) && *playURL == "" {
 		if advertisement != nil && advertisement.DeviceID != "" {
 			device.DeviceID = advertisement.DeviceID
 		}
@@ -854,9 +851,12 @@ func discoverAudioTarget(ctx context.Context, target string, port int) (*airplay
 	return nil, fmt.Errorf("no supported audio-only endpoint discovered for %s", target)
 }
 
-func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config airplay.AudioOnlyConfig, testMode bool, route airplay.AudioSource, store *airplay.CredentialStore, expectedID string) error {
+func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config airplay.AudioOnlyConfig, source string, testMode bool, route airplay.AudioSource, store *airplay.CredentialStore, expectedID string) error {
 	session, err := airplay.OpenAudioOnly(ctx, device, config, store, expectedID)
 	if errors.Is(err, airplay.ErrCredentialsRequired) && config.Password == "" && ctx.Err() == nil {
+		if source == "-" {
+			return fmt.Errorf("set DOUBLETAKE_CODE before streaming media from stdin: %w", err)
+		}
 		config.Password = readCredential(bufio.NewReader(os.Stdin), "Enter the receiver's configured password: ")
 		if config.Password == "" {
 			return errors.New("password cannot be empty")
@@ -867,6 +867,10 @@ func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config a
 		return err
 	}
 	defer session.Close()
+	if config.Buffered {
+		log.Printf("streaming buffered audio to %s (%s)", device.Name, device.IP)
+		return session.StreamBufferedSource(ctx, source)
+	}
 	var shared airplay.SharedAudioCapture
 	capture, err := shared.Acquire(ctx, testMode, airplay.AudioCodecALAC, route)
 	if err != nil {

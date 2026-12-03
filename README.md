@@ -223,6 +223,11 @@ receiver needs an interactive PIN. For example, pipe Streamlink output with
 With a running daemon, `play` accepts a file or URL and uses the first free
 display if you omit the target. Use `doubletake ctl disconnect TARGET` to stop early.
 
+For audio-only playback from a local file or URL, use
+`doubletake -target RECEIVER_IP -no-video -video-source ./clip.flac`.
+This uses buffered AirPlay 2 ALAC and requires a PTP-capable receiver that
+advertises buffered ALAC. The sender needs permission to bind UDP 319 and 320.
+
 ## Apple TV remote
 
 On Apple TVs that advertise AirPlay remote control, reuse a saved AirPlay PIN
