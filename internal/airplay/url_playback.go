@@ -21,6 +21,11 @@ const (
 	urlPlaybackStartWait = 25 * time.Second
 )
 
+// SupportsURLPlayback reports whether the receiver advertises a video player.
+func (i *ReceiverInfo) SupportsURLPlayback() bool {
+	return i.HasFeature(featureVideoV1) || i.HasFeature(featureVideoV2)
+}
+
 // ParsePlaybackURL accepts URLs the receiver can fetch with its own player.
 func ParsePlaybackURL(source string) (*url.URL, error) {
 	u, err := url.Parse(source)
@@ -42,10 +47,10 @@ func (c *AirPlayClient) PlayURL(ctx context.Context, source string, portMin, por
 		return errors.New("receiver playback requires a connected client")
 	}
 
-	v2 := c.info.HasFeature(featureVideoV2)
-	if !v2 && !c.info.HasFeature(featureVideoV1) {
+	if !c.info.SupportsURLPlayback() {
 		return errors.New("receiver does not advertise AirPlay URL playback")
 	}
+	v2 := c.info.HasFeature(featureVideoV2)
 	if v2 && !c.encrypted {
 		return errors.New("AirPlay Video V2 requires an encrypted pairing connection")
 	}

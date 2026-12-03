@@ -384,6 +384,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("get info failed: %v", err)
 	}
+	if *playURL != "" && !info.SupportsURLPlayback() {
+		log.Fatalf("%s does not advertise AirPlay URL playback", info.Name)
+	}
 	if device, audioOnly := client.AudioOnlyEndpoint(); audioOnly && *playURL == "" {
 		if advertisement != nil && advertisement.DeviceID != "" {
 			device.DeviceID = advertisement.DeviceID
