@@ -1,0 +1,104 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"doubletake/internal/airplay"
+
+	"golang.org/x/term"
+)
+
+func playReceiverURL(ctx context.Context, client *airplay.AirPlayClient, source string, portMin, portMax int) error {
+	fd := int(os.Stdin.Fd())
+	if !term.IsTerminal(fd) {
+		return client.PlayURL(ctx, source, portMin, portMax)
+	}
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return client.PlayURL(ctx, source, portMin, portMax)
+	}
+	defer term.Restore(fd, state)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	controls := make(chan airplay.URLPlaybackControl)
+	fmt.Fprint(os.Stderr, "Space/p play/pause · Left/Right seek 10s · i status · q stop\r\n")
+	go readURLPlaybackControls(ctx, controls)
+	return client.PlayURLWithControls(ctx, source, portMin, portMax, controls)
+}
+
+func readURLPlaybackControls(ctx context.Context, controls chan<- airplay.URLPlaybackControl) {
+	defer close(controls)
+	var keys remoteKeyboard
+	var data [32]byte
+	for {
+		n, err := os.Stdin.Read(data[:])
+		for _, key := range data[:n] {
+			status := keys.escape == 0 && key == 'i'
+			action, quit := keys.read(key)
+			control := airplay.URLPlaybackControl{Report: reportURLPlaybackState}
+			switch {
+			case quit:
+				control.Action = airplay.URLPlaybackStop
+			case status:
+				control.Action = airplay.URLPlaybackStatus
+				control.Report = func(state airplay.URLPlaybackState, err error) {
+					if err == nil && !state.HasPosition && !state.HasDuration && !state.HasRate {
+						fmt.Fprint(os.Stderr, "Receiver has not reported playback status\r\n")
+						return
+					}
+					reportURLPlaybackState(state, err)
+				}
+			case action == airplay.RemotePlayPause:
+				control.Action = airplay.URLPlaybackToggle
+			case action == airplay.RemoteLeft:
+				control.Action, control.SeekBy = airplay.URLPlaybackSeek, -10*time.Second
+			case action == airplay.RemoteRight:
+				control.Action, control.SeekBy = airplay.URLPlaybackSeek, 10*time.Second
+			default:
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case controls <- control:
+			}
+			if quit {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func reportURLPlaybackState(state airplay.URLPlaybackState, err error) {
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Playback control failed (%v)\r\n", err)
+		return
+	}
+	if state.HasPosition {
+		fmt.Fprintf(os.Stderr, "%.1fs", state.Position)
+		if state.HasDuration {
+			fmt.Fprintf(os.Stderr, " / %.1fs", state.Duration)
+		}
+	} else if state.HasDuration {
+		fmt.Fprintf(os.Stderr, "%.1fs total", state.Duration)
+	}
+	if state.HasRate {
+		if state.HasPosition || state.HasDuration {
+			fmt.Fprint(os.Stderr, " · ")
+		}
+		if state.Rate == 0 {
+			fmt.Fprint(os.Stderr, "paused")
+		} else {
+			fmt.Fprintf(os.Stderr, "playing at %gx", state.Rate)
+		}
+	}
+	if state.HasPosition || state.HasDuration || state.HasRate {
+		fmt.Fprint(os.Stderr, "\r\n")
+	}
+}

@@ -202,8 +202,9 @@ doubletake -target 192.168.1.77 -play-url 'https://example.net/clip.mp4'
 ```
 
 This mode supports direct HTTP(S) media URLs, including `.m3u8` HLS.
-The receiver fetches and decodes the media. Playback ends when the receiver
-finishes or you stop doubletake.
+The receiver fetches and decodes the media. In a terminal, **Space** or
+**p** toggles playback, **←** and **→** seek 10 seconds, **i** shows playback
+status, and **q** stops. Seeking depends on the receiver and the media.
 
 ```sh
 doubletake -target 192.168.1.77 -video-source ./clip.mp4

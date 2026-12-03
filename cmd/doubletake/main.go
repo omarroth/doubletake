@@ -592,7 +592,7 @@ func main() {
 	}
 	log.Println("pairing complete")
 	if *playURL != "" {
-		if err := client.PlayURL(ctx, *playURL, portMin, portMax); err != nil && ctx.Err() == nil {
+		if err := playReceiverURL(ctx, client, *playURL, portMin, portMax); err != nil && ctx.Err() == nil {
 			log.Fatal(err)
 		}
 		return

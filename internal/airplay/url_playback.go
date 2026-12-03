@@ -39,6 +39,12 @@ func ParsePlaybackURL(source string) (*url.URL, error) {
 // client. It returns after playback, or when the context is canceled. The URL
 // and its media are consumed by the receiver's player.
 func (c *AirPlayClient) PlayURL(ctx context.Context, source string, portMin, portMax int) error {
+	return c.PlayURLWithControls(ctx, source, portMin, portMax, nil)
+}
+
+// PlayURLWithControls serializes terminal and receiver controls with RTSP
+// keepalives on the same authenticated playback session.
+func (c *AirPlayClient) PlayURLWithControls(ctx context.Context, source string, portMin, portMax int, controls <-chan URLPlaybackControl) error {
 	u, err := ParsePlaybackURL(source)
 	if err != nil {
 		return err
@@ -62,10 +68,12 @@ func (c *AirPlayClient) PlayURL(ctx context.Context, source string, portMin, por
 	defer stop()
 
 	p := urlPlayback{
-		client: c,
-		uri:    fmt.Sprintf("rtsp://%s/%d", conn.LocalAddr().String(), rand.Uint32()),
-		uuid:   remoteUUID(),
-		media:  "file",
+		client:           c,
+		uri:              fmt.Sprintf("rtsp://%s/%d", conn.LocalAddr().String(), rand.Uint32()),
+		uuid:             remoteUUID(),
+		media:            "file",
+		controls:         controls,
+		receiverControls: make(chan URLPlaybackControl, 8),
 	}
 	if ext := strings.ToLower(path.Ext(u.Path)); ext == ".m3u8" || ext == ".m3u" {
 		p.media = "streaming"
@@ -96,15 +104,19 @@ func (c *AirPlayClient) PlayURL(ctx context.Context, source string, portMin, por
 }
 
 type urlPlayback struct {
-	client        *AirPlayClient
-	uri           string
-	uuid          string
-	media         string
-	headers       map[string]string
-	cleanupMethod string
-	cleanupURI    string
-	timing        net.PacketConn
-	event         *eventChannel
+	client           *AirPlayClient
+	uri              string
+	uuid             string
+	media            string
+	headers          map[string]string
+	cleanupMethod    string
+	cleanupURI       string
+	timing           net.PacketConn
+	event            *eventChannel
+	controls         <-chan URLPlaybackControl
+	receiverControls chan URLPlaybackControl
+	queueHeaders     map[string]string
+	paused           bool
 }
 
 func (p *urlPlayback) setup(ctx context.Context, portMin, portMax int) error {
@@ -176,7 +188,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 		return errors.New("receiver did not provide a device ID for URL playback")
 	}
 	itemID := remoteUUID()
-	events := urlPlaybackEvents{itemID: itemID, ready: make(chan struct{}), end: make(chan error, 1)}
+	events := urlPlaybackEvents{itemID: itemID, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
 	eventClosed := make(chan error, 1)
 	go func() { eventClosed <- serveEventRequests(ctx, p.event, events.receive) }()
 
@@ -200,7 +212,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 	if len(reply.Streams) != 1 || reply.Streams[0].ID == 0 {
 		return errors.New("receiver did not return a URL playback stream ID")
 	}
-	headers := withHeader(p.headers, "X-Apple-StreamID", fmt.Sprint(reply.Streams[0].ID))
+	p.queueHeaders = withHeader(p.headers, "X-Apple-StreamID", fmt.Sprint(reply.Streams[0].ID))
 	item := map[string]any{"uuid": itemID, "Content-Location": source, "mediaType": p.media}
 	if p.media == "streaming" {
 		invalidTime := map[string]int{"flags": 0, "value": 0, "epoch": 0, "timescale": 0}
@@ -213,11 +225,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 		{"type": "setProperty", "property": "actionAtItemEnd", "value": 1},
 		{"type": "setRate", "rate": 1.0},
 	} {
-		inner, err := plist.Marshal(command, plist.BinaryFormat)
-		if err != nil {
-			return err
-		}
-		if err := p.postPlist("/command", map[string]any{"params": map[string]any{"data": inner}}, headers); err != nil {
+		if err := p.sendQueueCommand(command); err != nil {
 			return fmt.Errorf("URL playback %s: %w", command["type"], err)
 		}
 	}
@@ -249,6 +257,16 @@ func (p *urlPlayback) waitForQueue(ctx context.Context, ready <-chan struct{}, e
 			return errors.New("receiver did not report that URL playback started")
 		case err := <-end:
 			return err
+		case control, ok := <-p.controls:
+			if !ok {
+				p.controls = nil
+			} else if p.control(control) {
+				return nil
+			}
+		case control := <-p.receiverControls:
+			if p.control(control) {
+				return nil
+			}
 		case err := <-closed:
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -273,10 +291,11 @@ func (p *urlPlayback) feedback() error {
 }
 
 type urlPlaybackEvents struct {
-	itemID  string
-	ready   chan struct{}
-	end     chan error
-	started bool
+	itemID   string
+	ready    chan struct{}
+	end      chan error
+	started  bool
+	controls chan<- URLPlaybackControl
 }
 
 func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) error {
@@ -294,6 +313,13 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 				return err
 			}
 		}
+	}
+	if command["type"] == "sendMediaRemoteCommand" {
+		receiveURLMediaRemote(command, events.controls)
+		return nil
+	}
+	if events.ready == nil {
+		return nil
 	}
 	params, _ := command["params"].(map[string]any)
 	item, ok := command["item"].(map[string]any)
@@ -342,7 +368,8 @@ func (events *urlPlaybackEvents) finish(err error) {
 
 func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	if p.event != nil {
-		go func() { _ = serveEventChannel(ctx, p.event, nil, nil) }()
+		events := urlPlaybackEvents{controls: p.receiverControls}
+		go func() { _ = serveEventRequests(ctx, p.event, events.receive) }()
 		if _, _, err := p.client.rtspRequest("RECORD", p.uri, "", nil, p.headers); err != nil {
 			return fmt.Errorf("URL playback RECORD: %w", err)
 		}
@@ -361,7 +388,7 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	if p.cleanupMethod == "" {
 		p.cleanupMethod, p.cleanupURI = "POST", "/stop"
 	}
-	if _, _, err := p.client.rtspRequest("POST", "/rate?value=1.000000", "", nil, p.headers); err != nil {
+	if err := p.setRate(false); err != nil {
 		return fmt.Errorf("URL playback rate: %w", err)
 	}
 
@@ -373,6 +400,18 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case control, ok := <-p.controls:
+			if !ok {
+				p.controls = nil
+			} else if p.control(control) {
+				return nil
+			}
+			continue
+		case control := <-p.receiverControls:
+			if p.control(control) {
+				return nil
+			}
+			continue
 		case <-ticker.C:
 			if p.client.encrypted {
 				if err := p.feedback(); err != nil {
@@ -380,17 +419,11 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 				}
 			}
 		}
-		data, _, err := p.client.rtspRequest("GET", "/playback-info", "", nil, p.headers)
+		info, err := p.playbackInfo()
 		if err != nil {
-			return fmt.Errorf("get URL playback state: %w", err)
+			return err
 		}
-		var info map[string]any
-		if len(data) != 0 {
-			if _, err := plist.Unmarshal(data, &info); err != nil {
-				return fmt.Errorf("decode URL playback state: %w", err)
-			}
-		}
-		if _, active := info["duration"]; active {
+		if info.HasDuration || info.HasPosition {
 			started = true
 		} else if started {
 			return nil
