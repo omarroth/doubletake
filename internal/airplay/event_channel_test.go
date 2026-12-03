@@ -29,7 +29,7 @@ func TestEncryptedEventChannelAcknowledgesSplitCommand(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveEventChannel(ctx, clientChannel, nil, nil)
+		serveErr <- serveEventRequests(ctx, clientChannel, nil)
 	}()
 
 	commandBody := []byte(strings.Repeat("x", 2200))
@@ -74,7 +74,7 @@ func TestPlaintextEventChannelPreservesPipelinedRequests(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveEventChannel(ctx, clientChannel, nil, nil)
+		serveErr <- serveEventRequests(ctx, clientChannel, nil)
 	}()
 
 	body1 := []byte("first")
@@ -123,7 +123,9 @@ func TestEventChannelUpdatesTimingPeerAndStillAcknowledges(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- serveEventChannel(ctx, clientChannel, clock, nil)
+		serveErr <- serveEventRequests(ctx, clientChannel, func(request eventRequest, receivedAt time.Time) error {
+			return handleEventRequest(request, clock, nil, receivedAt)
+		})
 	}()
 
 	const timeline = uint64(0x48e15caa8da00008)

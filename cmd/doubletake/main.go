@@ -869,7 +869,12 @@ func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config a
 	defer session.Close()
 	if config.Buffered {
 		log.Printf("streaming buffered audio to %s (%s)", device.Name, device.IP)
-		return session.StreamBufferedSource(ctx, source)
+		if source == "-" {
+			return session.StreamBufferedSource(ctx, source)
+		}
+		return withTerminalPlaybackControls(ctx, false, func(ctx context.Context, controls <-chan airplay.PlaybackControl) error {
+			return session.StreamBufferedSourceWithControls(ctx, source, controls)
+		})
 	}
 	var shared airplay.SharedAudioCapture
 	capture, err := shared.Acquire(ctx, testMode, airplay.AudioCodecALAC, route)

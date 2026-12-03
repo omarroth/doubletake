@@ -12,24 +12,34 @@ import (
 )
 
 func playReceiverURL(ctx context.Context, client *airplay.AirPlayClient, source string, portMin, portMax int) error {
+	return withTerminalPlaybackControls(ctx, true, func(ctx context.Context, controls <-chan airplay.PlaybackControl) error {
+		return client.PlayURLWithControls(ctx, source, portMin, portMax, controls)
+	})
+}
+
+func withTerminalPlaybackControls(ctx context.Context, seek bool, play func(context.Context, <-chan airplay.PlaybackControl) error) error {
 	fd := int(os.Stdin.Fd())
 	if !term.IsTerminal(fd) {
-		return client.PlayURL(ctx, source, portMin, portMax)
+		return play(ctx, nil)
 	}
 	state, err := term.MakeRaw(fd)
 	if err != nil {
-		return client.PlayURL(ctx, source, portMin, portMax)
+		return play(ctx, nil)
 	}
 	defer term.Restore(fd, state)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	controls := make(chan airplay.URLPlaybackControl)
-	fmt.Fprint(os.Stderr, "Space/p play/pause · Left/Right seek 10s · i status · q stop\r\n")
-	go readURLPlaybackControls(ctx, controls)
-	return client.PlayURLWithControls(ctx, source, portMin, portMax, controls)
+	controls := make(chan airplay.PlaybackControl)
+	fmt.Fprint(os.Stderr, "Space/p play/pause · ")
+	if seek {
+		fmt.Fprint(os.Stderr, "Left/Right seek 10s · ")
+	}
+	fmt.Fprint(os.Stderr, "i status · q stop\r\n")
+	go readPlaybackControls(ctx, seek, controls)
+	return play(ctx, controls)
 }
 
-func readURLPlaybackControls(ctx context.Context, controls chan<- airplay.URLPlaybackControl) {
+func readPlaybackControls(ctx context.Context, seek bool, controls chan<- airplay.PlaybackControl) {
 	defer close(controls)
 	var keys remoteKeyboard
 	var data [32]byte
@@ -38,25 +48,25 @@ func readURLPlaybackControls(ctx context.Context, controls chan<- airplay.URLPla
 		for _, key := range data[:n] {
 			status := keys.escape == 0 && key == 'i'
 			action, quit := keys.read(key)
-			control := airplay.URLPlaybackControl{Report: reportURLPlaybackState}
+			control := airplay.PlaybackControl{Report: reportPlaybackState}
 			switch {
 			case quit:
-				control.Action = airplay.URLPlaybackStop
+				control.Action = airplay.PlaybackStop
 			case status:
-				control.Action = airplay.URLPlaybackStatus
-				control.Report = func(state airplay.URLPlaybackState, err error) {
+				control.Action = airplay.PlaybackStatus
+				control.Report = func(state airplay.PlaybackState, err error) {
 					if err == nil && !state.HasPosition && !state.HasDuration && !state.HasRate {
 						fmt.Fprint(os.Stderr, "Receiver has not reported playback status\r\n")
 						return
 					}
-					reportURLPlaybackState(state, err)
+					reportPlaybackState(state, err)
 				}
 			case action == airplay.RemotePlayPause:
-				control.Action = airplay.URLPlaybackToggle
-			case action == airplay.RemoteLeft:
-				control.Action, control.SeekBy = airplay.URLPlaybackSeek, -10*time.Second
-			case action == airplay.RemoteRight:
-				control.Action, control.SeekBy = airplay.URLPlaybackSeek, 10*time.Second
+				control.Action = airplay.PlaybackToggle
+			case seek && action == airplay.RemoteLeft:
+				control.Action, control.SeekBy = airplay.PlaybackSeek, -10*time.Second
+			case seek && action == airplay.RemoteRight:
+				control.Action, control.SeekBy = airplay.PlaybackSeek, 10*time.Second
 			default:
 				continue
 			}
@@ -75,7 +85,7 @@ func readURLPlaybackControls(ctx context.Context, controls chan<- airplay.URLPla
 	}
 }
 
-func reportURLPlaybackState(state airplay.URLPlaybackState, err error) {
+func reportPlaybackState(state airplay.PlaybackState, err error) {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Playback control failed (%v)\r\n", err)
 		return

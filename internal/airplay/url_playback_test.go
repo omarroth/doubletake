@@ -77,10 +77,10 @@ func TestReceiverURLPlayback(t *testing.T) {
 			if err := client.Pair(ctx, ""); err != nil {
 				t.Fatal(err)
 			}
-			var controls chan URLPlaybackControl
+			var controls chan PlaybackControl
 			results := make(chan error, 4)
 			if tc.control {
-				controls = make(chan URLPlaybackControl)
+				controls = make(chan PlaybackControl)
 				go runURLPlaybackFixtureControls(ctx, controls, receiverPaused, results)
 			}
 			if err := client.PlayURLWithControls(ctx, media.URL+tc.file, 0, 0, controls); err != nil {
@@ -118,16 +118,16 @@ func TestReceiverURLPlayback(t *testing.T) {
 	}
 }
 
-func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- URLPlaybackControl, paused <-chan struct{}, results chan<- error) {
+func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- PlaybackControl, paused <-chan struct{}, results chan<- error) {
 	defer close(controls)
 	select {
 	case <-ctx.Done():
 		return
 	case <-paused:
 	}
-	for _, action := range []URLPlaybackAction{URLPlaybackToggle, URLPlaybackSeek, URLPlaybackStatus, URLPlaybackStop} {
-		control := URLPlaybackControl{Action: action, SeekBy: 10 * time.Second, Report: func(state URLPlaybackState, err error) {
-			if action == URLPlaybackStatus && err == nil &&
+	for _, action := range []PlaybackAction{PlaybackToggle, PlaybackSeek, PlaybackStatus, PlaybackStop} {
+		control := PlaybackControl{Action: action, SeekBy: 10 * time.Second, Report: func(state PlaybackState, err error) {
+			if action == PlaybackStatus && err == nil &&
 				(!state.HasDuration || state.Duration != 60 || !state.HasPosition || state.Position != 32.5 || !state.HasRate || state.Rate != 1) {
 				err = fmt.Errorf("unexpected URL playback status %+v", state)
 			}

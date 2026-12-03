@@ -99,6 +99,10 @@ func (b *bufferedAudioStream) close() {
 // StreamBufferedSource decodes the selected audio track locally and sends
 // lossless frames to the receiver ahead of the scheduled render time.
 func (s *AudioOnlySession) StreamBufferedSource(ctx context.Context, source string) error {
+	return s.StreamBufferedSourceWithControls(ctx, source, nil)
+}
+
+func (s *AudioOnlySession) StreamBufferedSourceWithControls(ctx context.Context, source string, controls <-chan PlaybackControl) error {
 	if s.buffered == nil {
 		return errors.New("media sources require a buffered audio session")
 	}
@@ -128,39 +132,77 @@ func (s *AudioOnlySession) StreamBufferedSource(ctx context.Context, source stri
 			_ = pipeline.stdout.Close()
 		})
 	}
+	timeline := newBufferedTimeline(format.sampleRate, s.buffered.rtp)
+	controlDone, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(controlDone)
+		timeline.serveControls(ctx, controls, s.bufferedControls, s.setBufferedAudioRate, func() {
+			close(stopped)
+			stop()
+		})
+	}()
 	err = s.runAudioStream(ctx, stop, nil, func(ctx context.Context) error {
-		return s.buffered.play(ctx, pipeline.stdout, s.setBufferedAudioAnchor)
+		return s.buffered.play(ctx, pipeline.stdout, timeline, s.setBufferedAudioRate)
 	})
 	stop()
-	if decodeErr := <-pipeline.waitResult; decodeErr != nil && err == nil {
+	<-controlDone
+	decodeErr := <-pipeline.waitResult
+	select {
+	case <-stopped:
+		return nil
+	default:
+	}
+	if decodeErr != nil && err == nil {
 		return fmt.Errorf("decode buffered audio source: %w", decodeErr)
 	}
 	return err
 }
 
-func (s *AudioOnlySession) setBufferedAudioAnchor(rtp uint32, start time.Time) error {
+func (s *AudioOnlySession) setBufferedAudioRate(rate int, rtp uint32, start time.Time) (bufferedRateReply, error) {
 	b := s.buffered
-	body, err := plist.Marshal(bufferedAudioAnchor(rtp, b.clock.nanosecondsAt(start), b.clock.clockID), plist.BinaryFormat)
+	request := map[string]any{"rate": rate}
+	var nanos uint64
+	if rate == 1 {
+		nanos = b.clock.nanosecondsAt(start)
+		request = bufferedAudioAnchor(rtp, nanos, b.clock.clockID)
+	}
+	body, err := plist.Marshal(request, plist.BinaryFormat)
 	if err != nil {
-		return err
+		return bufferedRateReply{}, err
 	}
 	reply, err := s.request("SETRATEANCHORTIME", s.uri, "application/x-apple-binary-plist", body)
 	if err != nil {
-		return err
+		return bufferedRateReply{}, err
 	}
+	var response map[string]any
 	if len(reply) > 0 {
-		var result struct {
-			Status int `plist:"status"`
+		if _, err := plist.Unmarshal(reply, &response); err != nil {
+			return bufferedRateReply{}, err
 		}
-		if _, err := plist.Unmarshal(reply, &result); err != nil {
-			return err
-		}
-		if result.Status != 0 {
-			return fmt.Errorf("receiver returned anchor status %d", result.Status)
+		if status := plistInt(response["status"]); status != 0 {
+			return bufferedRateReply{}, fmt.Errorf("receiver returned anchor status %d", status)
 		}
 	}
-	dbg("[AUDIO] buffered audio start rtp=%d lead=%v sampleRate=%d bitDepth=%d", rtp, b.lead, b.format.sampleRate, b.format.bitDepth)
-	return nil
+	start = bufferedRenderStart(response, start, nanos, b.clock.clockID)
+	available, ok := response["firstAvailableSampleTS"]
+	dbg("[AUDIO] buffered audio rate=%d rtp=%d lead=%v sampleRate=%d bitDepth=%d", rate, rtp, b.lead, b.format.sampleRate, b.format.bitDepth)
+	return bufferedRateReply{start: start, firstAvailable: uint32(plistUint64(available)), hasFirstAvailable: ok}, nil
+}
+
+func bufferedRenderStart(response map[string]any, start time.Time, scheduledNanos, clockID uint64) time.Time {
+	seconds, haveSeconds := response["renderStartNetworkTimeSecs"]
+	fraction, haveFraction := response["renderStartNetworkTimeFrac"]
+	if start.IsZero() || !haveSeconds || !haveFraction ||
+		plistUint64(response["renderStartNetworkTimeTimelineID"]) != clockID ||
+		plistUint64(response["renderStartNetworkTimeFlags"])&1 != 0 {
+		return start
+	}
+	// The timestamp's seconds field is signed and wraps. Only the difference
+	// from the requested time is needed to preserve the local monotonic clock.
+	secondDelta := int32(uint32(plistUint64(seconds)) - uint32(scheduledNanos/uint64(time.Second)))
+	fracNanos, _ := bits.Mul64(plistUint64(fraction), uint64(time.Second))
+	return start.Add(time.Duration(secondDelta)*time.Second +
+		time.Duration(fracNanos) - time.Duration(scheduledNanos%uint64(time.Second)))
 }
 
 func bufferedAudioAnchor(rtp uint32, nanos, clockID uint64) map[string]any {
@@ -173,7 +215,7 @@ func bufferedAudioAnchor(rtp uint32, nanos, clockID uint64) map[string]any {
 	}
 }
 
-func (b *bufferedAudioStream) play(ctx context.Context, source io.Reader, anchor func(uint32, time.Time) error) error {
+func (b *bufferedAudioStream) play(ctx context.Context, source io.Reader, timeline *bufferedTimeline, setRate bufferedRateCommand) error {
 	stop := context.AfterFunc(ctx, func() { _ = b.data.Close() })
 	defer stop()
 
@@ -181,14 +223,7 @@ func (b *bufferedAudioStream) play(ctx context.Context, source io.Reader, anchor
 	pcm := make([]byte, alacScreenFrameSamples*bytesPerSampleFrame)
 	encoded := make([]byte, 4096)
 	var alac alacEncoder
-	var start time.Time
-	var frames int64
-	duration := func() time.Duration {
-		// Split before multiplying to avoid overflow on very long inputs.
-		samples := frames * alacScreenFrameSamples
-		rate := int64(b.format.sampleRate)
-		return time.Duration(samples/rate)*time.Second + time.Duration(samples%rate)*time.Second/time.Duration(rate)
-	}
+	var samples uint64
 	anchorRTP := b.rtp
 	for {
 		n, err := io.ReadFull(source, pcm)
@@ -196,12 +231,13 @@ func (b *bufferedAudioStream) play(ctx context.Context, source io.Reader, anchor
 		case ctx.Err() != nil:
 			return ctx.Err()
 		case errors.Is(err, io.EOF):
-			if frames == 0 {
+			if samples == 0 {
 				return errors.New("media source produced no audio")
 			}
 			// TCP delivery can get ahead of render. Keep the session alive
 			// until the final sample has played, including on short files.
-			return waitForMediaPTS(ctx, start.Add(duration()))
+			timeline.markEOF()
+			return timeline.wait(ctx, samples, 0)
 		case errors.Is(err, io.ErrUnexpectedEOF) && n%bytesPerSampleFrame == 0:
 			clear(pcm[n:])
 		case err != nil:
@@ -210,8 +246,8 @@ func (b *bufferedAudioStream) play(ctx context.Context, source io.Reader, anchor
 
 		// Do not let the decoder and TCP send buffer fill unboundedly when
 		// playing a local file. The receiver may throttle reads on its own.
-		if frames > 0 {
-			if err := waitForMediaPTS(ctx, start.Add(duration()).Add(-b.lead)); err != nil {
+		if samples > 0 {
+			if err := timeline.wait(ctx, samples, b.lead); err != nil {
 				return err
 			}
 		}
@@ -226,13 +262,16 @@ func (b *bufferedAudioStream) play(ctx context.Context, source io.Reader, anchor
 			}
 			return fmt.Errorf("send buffered audio frame: %w", err)
 		}
-		if frames == 0 {
-			start = time.Now().Add(b.lead)
-			if err := anchor(anchorRTP, start); err != nil {
+		if samples == 0 {
+			start := time.Now().Add(b.lead)
+			reply, err := setRate(1, anchorRTP, start)
+			if err != nil {
 				return fmt.Errorf("buffered audio SETRATEANCHORTIME: %w", err)
 			}
+			timeline.begin(reply.start)
 		}
-		frames++
+		samples += alacScreenFrameSamples
+		timeline.recordSent(samples)
 	}
 }
 

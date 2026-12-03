@@ -33,15 +33,16 @@ type AudioOnlyConfig struct {
 
 // AudioOnlySession holds the control and media channels for direct audio.
 type AudioOnlySession struct {
-	client   *AirPlayClient
-	stream   *AudioStream
-	buffered *bufferedAudioStream
-	timing   net.PacketConn
-	event    net.Conn
-	airPlay2 bool
-	uri      string
-	headers  map[string]string
-	playback audioPlayback
+	client           *AirPlayClient
+	stream           *AudioStream
+	buffered         *bufferedAudioStream
+	bufferedControls <-chan PlaybackControl
+	timing           net.PacketConn
+	event            net.Conn
+	airPlay2         bool
+	uri              string
+	headers          map[string]string
+	playback         audioPlayback
 
 	stopTiming     context.CancelFunc
 	releaseClock   func()

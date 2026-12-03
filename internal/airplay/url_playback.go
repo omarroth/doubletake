@@ -44,7 +44,7 @@ func (c *AirPlayClient) PlayURL(ctx context.Context, source string, portMin, por
 
 // PlayURLWithControls serializes terminal and receiver controls with RTSP
 // keepalives on the same authenticated playback session.
-func (c *AirPlayClient) PlayURLWithControls(ctx context.Context, source string, portMin, portMax int, controls <-chan URLPlaybackControl) error {
+func (c *AirPlayClient) PlayURLWithControls(ctx context.Context, source string, portMin, portMax int, controls <-chan PlaybackControl) error {
 	u, err := ParsePlaybackURL(source)
 	if err != nil {
 		return err
@@ -73,7 +73,7 @@ func (c *AirPlayClient) PlayURLWithControls(ctx context.Context, source string, 
 		uuid:             remoteUUID(),
 		media:            "file",
 		controls:         controls,
-		receiverControls: make(chan URLPlaybackControl, 8),
+		receiverControls: make(chan PlaybackControl, 8),
 	}
 	if ext := strings.ToLower(path.Ext(u.Path)); ext == ".m3u8" || ext == ".m3u" {
 		p.media = "streaming"
@@ -113,8 +113,8 @@ type urlPlayback struct {
 	cleanupURI       string
 	timing           net.PacketConn
 	event            *eventChannel
-	controls         <-chan URLPlaybackControl
-	receiverControls chan URLPlaybackControl
+	controls         <-chan PlaybackControl
+	receiverControls chan PlaybackControl
 	queueHeaders     map[string]string
 	paused           bool
 }
@@ -295,27 +295,35 @@ type urlPlaybackEvents struct {
 	ready    chan struct{}
 	end      chan error
 	started  bool
-	controls chan<- URLPlaybackControl
+	controls chan<- PlaybackControl
 }
 
-func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) error {
+func decodePlaybackEvent(request eventRequest) (map[string]any, error) {
 	if request.method != "POST" || request.path != "/command" || len(request.body) == 0 {
-		return nil
+		return nil, nil
 	}
 	var command map[string]any
 	if _, err := plist.Unmarshal(request.body, &command); err != nil {
-		return err
+		return nil, err
 	}
 	if params, ok := command["params"].(map[string]any); ok {
 		if data, ok := params["data"].([]byte); ok {
 			command = nil
 			if _, err := plist.Unmarshal(data, &command); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
+	return command, nil
+}
+
+func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) error {
+	command, err := decodePlaybackEvent(request)
+	if err != nil {
+		return err
+	}
 	if command["type"] == "sendMediaRemoteCommand" {
-		receiveURLMediaRemote(command, events.controls)
+		receivePlaybackMediaRemote(command, events.controls)
 		return nil
 	}
 	if events.ready == nil {

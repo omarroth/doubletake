@@ -66,8 +66,8 @@ func TestBufferedAudioCancellationInterruptsThrottledTCP(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		source := bytes.NewReader(make([]byte, 352*6))
-		done <- stream.play(ctx, source, func(uint32, time.Time) error {
-			return errors.New("anchor should not be sent while the initial write is blocked")
+		done <- stream.play(ctx, source, newBufferedTimeline(48000, 0), func(int, uint32, time.Time) (bufferedRateReply, error) {
+			return bufferedRateReply{}, errors.New("anchor should not be sent while the initial write is blocked")
 		})
 	}()
 	select {
@@ -115,6 +115,8 @@ func TestBufferedAudioLosslessPlayback(t *testing.T) {
 		return event, general, err
 	}}
 	media := remoteTestListener(t)
+	events := remoteTestListener(t)
+	resume := make(chan struct{})
 	result := make(chan bufferedFixtureResult, 1)
 	go func() {
 		conn, err := server.listener.Accept()
@@ -123,12 +125,12 @@ func TestBufferedAudioLosslessPlayback(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		frames, err := serveBufferedAudioFixture(ctx, server, conn, media, pool)
+		frames, err := serveBufferedAudioFixture(ctx, server, conn, media, events, pool, resume)
 		result <- bufferedFixtureResult{frames, err}
 	}()
 	device := server.AirPlayDevice()
 	session, err := OpenAudioOnly(ctx, device, AudioOnlyConfig{
-		Buffered: true, PlayoutLatency: 80 * time.Millisecond, ptpPool: pool,
+		Buffered: true, PlayoutLatency: 500 * time.Millisecond, ptpPool: pool,
 	}, nil, device.DeviceID)
 	if err != nil {
 		select {
@@ -151,7 +153,48 @@ func TestBufferedAudioLosslessPlayback(t *testing.T) {
 	}
 	source := filepath.Join(t.TempDir(), "tone.wav")
 	writeBufferedAudioWAV(t, source, pcm)
-	if err := session.StreamBufferedSource(ctx, source); err != nil {
+	controls := make(chan PlaybackControl)
+	streamDone := make(chan error, 1)
+	go func() { streamDone <- session.StreamBufferedSourceWithControls(ctx, source, controls) }()
+	command := func(action PlaybackAction) PlaybackState {
+		answer := make(chan PlaybackState, 1)
+		controlErr := make(chan error, 1)
+		control := PlaybackControl{Action: action, Report: func(state PlaybackState, err error) {
+			answer <- state
+			controlErr <- err
+		}}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case err := <-streamDone:
+			t.Fatalf("buffered media stopped before command %d: %v", action, err)
+		case controls <- control:
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case err := <-controlErr:
+			if err != nil {
+				t.Fatalf("buffered command %d: %v", action, err)
+			}
+		}
+		return <-answer
+	}
+	for !command(PlaybackStatus).HasRate {
+		time.Sleep(10 * time.Millisecond)
+	}
+	command(PlaybackToggle)
+	pausedPosition := (32 * time.Second / 48000).Seconds()
+	if state := command(PlaybackStatus); state.Rate != 0 || !state.HasPosition || state.Position != pausedPosition {
+		t.Fatalf("paused status = %+v, want position %v", state, pausedPosition)
+	}
+	// The initial 500 ms anchor would have drained this short clip by now.
+	time.Sleep(550 * time.Millisecond)
+	if state := command(PlaybackStatus); !state.HasPosition || state.Rate != 0 || state.Position != pausedPosition {
+		t.Fatalf("paused playback advanced while waiting: %+v", state)
+	}
+	close(resume)
+	if err := <-streamDone; err != nil {
 		select {
 		case reply := <-result:
 			t.Fatalf("stream buffered audio: %v (receiver: %v)", err, reply.err)
@@ -170,8 +213,8 @@ func TestBufferedAudioLosslessPlayback(t *testing.T) {
 	if err := os.WriteFile(caf, multiFrameALACCAFForFormat(receiver.frames, 48000, 24), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	command := exec.CommandContext(ctx, ffmpeg, "-v", "error", "-i", caf, "-f", "s24le", "-")
-	decoded, err := command.Output()
+	decoder := exec.CommandContext(ctx, ffmpeg, "-v", "error", "-i", caf, "-f", "s24le", "-")
+	decoded, err := decoder.Output()
 	if err != nil {
 		t.Fatalf("decode captured buffered ALAC: %v", err)
 	}
@@ -210,7 +253,7 @@ type bufferedFixtureResult struct {
 	err    error
 }
 
-func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn net.Conn, media *net.TCPListener, pool *ptpClockPool) ([][]byte, error) {
+func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn net.Conn, media, events *net.TCPListener, pool *ptpClockPool, resume <-chan struct{}) ([][]byte, error) {
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	pairing, err := newReceiverPairingState(receiverPairingConfig{
 		identifier: server.identifier, privateKey: server.privateKey, controllers: server.controllers,
@@ -222,9 +265,11 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 	state := receiverConnection{server: server, conn: conn, reader: bufio.NewReader(conn), pairing: pairing}
 	var stage int
 	var clockID uint64
+	var firstRTP uint32
 	var key []byte
 	var renderStart time.Time
 	var mediaResult chan bufferedFixtureResult
+	eventResult := make(chan error, 1)
 	for {
 		req, err := readReceiverRequest(state.reader)
 		if err != nil {
@@ -268,9 +313,31 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 			if body["timingProtocol"] != "PTP" || clockID == 0 || body["streams"] != nil {
 				return nil, errors.New("invalid buffered session SETUP")
 			}
-			response.body, err = plist.Marshal(map[string]any{}, plist.BinaryFormat)
+			response.body, err = plist.Marshal(map[string]any{"eventPort": events.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
 			stage++
 		case stage == 1 && req.method == "RECORD":
+			conn, err := events.Accept()
+			if err != nil {
+				return nil, err
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			keys, _ := pairing.sessionKeys()
+			salt := []byte("Events-Salt")
+			reader := hkdfSHA512(keys.sharedSecret, salt, []byte("Events-Read-Encryption-Key"), chacha20poly1305.KeySize)
+			writer := hkdfSHA512(keys.sharedSecret, salt, []byte("Events-Write-Encryption-Key"), chacha20poly1305.KeySize)
+			event, err := newReceiverHAPStream(conn, reader, writer)
+			if err != nil {
+				return nil, err
+			}
+			go func() {
+				select {
+				case <-ctx.Done():
+					eventResult <- ctx.Err()
+				case <-resume:
+					eventResult <- sendURLPlaybackFixtureEvent(event, map[string]any{"type": "sendMediaRemoteCommand", "value": "play"}, false)
+				}
+			}()
 			stage++
 		case stage == 2 && req.method == "SETUP":
 			streams, _ := body["streams"].([]any)
@@ -305,20 +372,42 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 			}
 			nanos, _ := bits.Mul64(plistUint64(body["networkTimeFrac"]), uint64(time.Second))
 			renderStart = time.Unix(int64(plistInt(body["networkTimeSecs"])), int64(nanos))
-			rtp := uint32(plistUint64(body["rtpTime"]))
+			firstRTP = uint32(plistUint64(body["rtpTime"]))
 			mediaResult = make(chan bufferedFixtureResult, 1)
 			go func() {
-				packets, err := readBufferedAudioFixture(media, key, rtp)
+				packets, err := readBufferedAudioFixture(media, key, firstRTP)
 				mediaResult <- bufferedFixtureResult{packets, err}
 			}()
 			stage++
+		case stage == 5 && req.method == "SETRATEANCHORTIME":
+			if plistInt(body["rate"]) != 0 || body["rtpTime"] != nil || body["networkTimeFrac"] != nil {
+				return nil, fmt.Errorf("invalid buffered pause request %v", body)
+			}
+			response.body, err = plist.Marshal(map[string]any{"firstAvailableSampleTS": firstRTP + 32}, plist.BinaryFormat)
+			stage++
+		case stage == 6 && req.method == "SETRATEANCHORTIME":
+			if plistInt(body["rate"]) != 1 || uint32(plistUint64(body["rtpTime"])) != firstRTP+32 ||
+				plistUint64(body["networkTimeTimelineID"]) != clockID {
+				return nil, fmt.Errorf("invalid buffered resume request %v", body)
+			}
+			nanos, _ := bits.Mul64(plistUint64(body["networkTimeFrac"]), uint64(time.Second))
+			renderStart = time.Unix(int64(plistInt(body["networkTimeSecs"])), int64(nanos))
+			stage++
 		case req.method == "POST" && req.uri == "/feedback":
-		case stage == 5 && req.method == "TEARDOWN":
+		case stage == 7 && req.method == "TEARDOWN":
 			if err := state.writeResponse(req, response); err != nil {
 				return nil, err
 			}
-			if time.Now().Before(renderStart.Add(3 * 352 * time.Second / 48000)) {
+			if time.Now().Before(renderStart.Add((3*352 - 32) * time.Second / 48000)) {
 				return nil, errors.New("teardown arrived before the last buffered samples could play")
+			}
+			select {
+			case err := <-eventResult:
+				if err != nil {
+					return nil, err
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
 			}
 			select {
 			case result := <-mediaResult:

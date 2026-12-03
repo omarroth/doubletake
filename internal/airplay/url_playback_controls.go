@@ -8,26 +8,26 @@ import (
 	"howett.net/plist"
 )
 
-type URLPlaybackAction uint8
+type PlaybackAction uint8
 
 const (
-	URLPlaybackToggle URLPlaybackAction = iota + 1
-	URLPlaybackSeek
-	URLPlaybackStatus
-	URLPlaybackStop
-	urlPlaybackPause
-	urlPlaybackResume
+	PlaybackToggle PlaybackAction = iota + 1
+	PlaybackSeek
+	PlaybackStatus
+	PlaybackStop
+	playbackPause
+	playbackResume
 )
 
-// URLPlaybackControl is a command for the active receiver-native player.
+// PlaybackControl is a command for the active media playback session.
 // Report runs on the playback session's control loop after the request.
-type URLPlaybackControl struct {
-	Action URLPlaybackAction
+type PlaybackControl struct {
+	Action PlaybackAction
 	SeekBy time.Duration
-	Report func(URLPlaybackState, error)
+	Report func(PlaybackState, error)
 }
 
-type URLPlaybackState struct {
+type PlaybackState struct {
 	Position, Duration, Rate          float64 // seconds and playback multiplier
 	HasPosition, HasDuration, HasRate bool
 }
@@ -57,22 +57,22 @@ func (p *urlPlayback) setRate(paused bool) error {
 	return err
 }
 
-func (p *urlPlayback) playbackInfo() (URLPlaybackState, error) {
+func (p *urlPlayback) playbackInfo() (PlaybackState, error) {
 	headers := p.headers
 	if p.queueHeaders != nil {
 		headers = p.queueHeaders
 	}
 	body, _, err := p.client.rtspRequest("GET", "/playback-info", "", nil, headers)
 	if err != nil {
-		return URLPlaybackState{}, fmt.Errorf("get URL playback state: %w", err)
+		return PlaybackState{}, fmt.Errorf("get URL playback state: %w", err)
 	}
 	var info map[string]any
 	if len(body) > 0 {
 		if _, err := plist.Unmarshal(body, &info); err != nil {
-			return URLPlaybackState{}, fmt.Errorf("decode URL playback state: %w", err)
+			return PlaybackState{}, fmt.Errorf("decode URL playback state: %w", err)
 		}
 	}
-	state := URLPlaybackState{}
+	state := PlaybackState{}
 	state.Position, state.HasPosition = playbackSeconds(info, "position", "positionCMTime")
 	state.Duration, state.HasDuration = playbackSeconds(info, "duration", "durationCMTime")
 	state.Rate, state.HasRate = plistNumericValue(info["rate"])
@@ -128,22 +128,22 @@ func (p *urlPlayback) seekBy(delta time.Duration) error {
 
 // control runs only on the RTSP loop. In particular, the reverse event reader
 // must acknowledge the receiver without waiting for a second RTSP request.
-func (p *urlPlayback) control(control URLPlaybackControl) (stopped bool) {
-	var state URLPlaybackState
+func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
+	var state PlaybackState
 	var err error
 	switch control.Action {
-	case URLPlaybackToggle:
+	case PlaybackToggle:
 		// Refresh the rate so a change made on the TV is reflected in the
 		// next keyboard toggle. Older receivers may omit the rate.
 		_, _ = p.playbackInfo()
 		err = p.setRate(!p.paused)
-	case urlPlaybackPause, urlPlaybackResume:
-		err = p.setRate(control.Action == urlPlaybackPause)
-	case URLPlaybackSeek:
+	case playbackPause, playbackResume:
+		err = p.setRate(control.Action == playbackPause)
+	case PlaybackSeek:
 		err = p.seekBy(control.SeekBy)
-	case URLPlaybackStatus:
+	case PlaybackStatus:
 		state, err = p.playbackInfo()
-	case URLPlaybackStop:
+	case PlaybackStop:
 		stopped = true
 		if p.queueHeaders != nil {
 			err = p.sendQueueCommand(map[string]any{"type": "stop"})
@@ -164,36 +164,36 @@ func (p *urlPlayback) control(control URLPlaybackControl) (stopped bool) {
 	return stopped
 }
 
-func receiveURLMediaRemote(command map[string]any, controls chan<- URLPlaybackControl) {
-	var action URLPlaybackAction
+func receivePlaybackMediaRemote(command map[string]any, controls chan<- PlaybackControl) {
+	var action PlaybackAction
 	// Apple sends the MediaRemote command as a decimal string, with the
 	// four-character AirPlay command as the alternative on older receivers.
 	if modern, _ := command["modernMediaRemoteCommand"].(string); modern != "" {
 		switch modern {
 		case "0":
-			action = urlPlaybackResume
+			action = playbackResume
 		case "1":
-			action = urlPlaybackPause
+			action = playbackPause
 		case "2":
-			action = URLPlaybackToggle
+			action = PlaybackToggle
 		case "3":
-			action = URLPlaybackStop
+			action = PlaybackStop
 		}
 	} else {
 		switch command["value"] {
 		case "play", "plrs":
-			action = urlPlaybackResume
+			action = playbackResume
 		case "paus":
-			action = urlPlaybackPause
+			action = playbackPause
 		case "plps":
-			action = URLPlaybackToggle
+			action = PlaybackToggle
 		case "stop":
-			action = URLPlaybackStop
+			action = PlaybackStop
 		}
 	}
 	if action != 0 {
 		select {
-		case controls <- URLPlaybackControl{Action: action}:
+		case controls <- PlaybackControl{Action: action}:
 		default:
 		}
 	}

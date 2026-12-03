@@ -67,6 +67,12 @@ func newEventChannel(conn net.Conn, encrypted bool, sharedSecret []byte) (*event
 }
 
 func (c *AirPlayClient) connectEventChannel(ctx context.Context, port int, clock *mediaClock, keyFrames chan<- struct{}) (net.Conn, error) {
+	return c.connectEventRequests(ctx, port, func(request eventRequest, receivedAt time.Time) error {
+		return handleEventRequest(request, clock, keyFrames, receivedAt)
+	})
+}
+
+func (c *AirPlayClient) connectEventRequests(ctx context.Context, port int, handle func(eventRequest, time.Time) error) (net.Conn, error) {
 	if port <= 0 {
 		return nil, nil
 	}
@@ -75,7 +81,7 @@ func (c *AirPlayClient) connectEventChannel(ctx context.Context, port int, clock
 		return nil, err
 	}
 	go func() {
-		if err := serveEventChannel(ctx, channel, clock, keyFrames); err != nil {
+		if err := serveEventRequests(ctx, channel, handle); err != nil {
 			dbg("[EVENT] channel failed: %v", err)
 			_ = channel.conn.Close()
 		}
@@ -307,15 +313,9 @@ func handleEventRequest(request eventRequest, clock *mediaClock, keyFrames chan<
 	return nil
 }
 
-// serveEventChannel acknowledges receiver-to-sender commands until teardown.
+// serveEventRequests acknowledges receiver-to-sender commands until teardown.
 // Command decoding is deliberately best-effort: Apple receivers expect a 200
 // acknowledgement even when a command is irrelevant to this sender.
-func serveEventChannel(ctx context.Context, channel *eventChannel, clock *mediaClock, keyFrames chan<- struct{}) error {
-	return serveEventRequests(ctx, channel, func(request eventRequest, receivedAt time.Time) error {
-		return handleEventRequest(request, clock, keyFrames, receivedAt)
-	})
-}
-
 func serveEventRequests(ctx context.Context, channel *eventChannel, handle func(eventRequest, time.Time) error) error {
 	done := make(chan struct{})
 	go func() {
@@ -339,8 +339,10 @@ func serveEventRequests(ctx context.Context, channel *eventChannel, handle func(
 		receivedAt := time.Now()
 
 		dbg("[EVENT] <- %s %s CSeq=%d body=%d", request.method, request.path, request.cseq, request.bodyLength)
-		if err := handle(request, receivedAt); err != nil {
-			dbg("[EVENT] command ignored: %v", err)
+		if handle != nil {
+			if err := handle(request, receivedAt); err != nil {
+				dbg("[EVENT] command ignored: %v", err)
+			}
 		}
 
 		response := fmt.Sprintf("RTSP/1.0 200 OK\r\nCSeq: %d\r\nContent-Length: 0\r\n\r\n", request.cseq)

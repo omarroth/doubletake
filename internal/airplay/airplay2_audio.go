@@ -198,8 +198,20 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	if timingPort := plistInt(session["timingPort"]); clock == nil && timingPort > 0 && timingPort <= 65535 {
 		go sendNTPTimingProbesWithClock(timingCtx, timing, client.sessionPeerHost(), timingPort, nowNTP)
 	}
+	var bufferedControls chan PlaybackControl
 	if eventPort := plistInt(session["eventPort"]); eventPort > 0 && eventPort <= 65535 {
-		event, err = client.connectEventChannel(timingCtx, eventPort, nil, nil)
+		if cfg.Buffered {
+			bufferedControls = make(chan PlaybackControl, 8)
+			event, err = client.connectEventRequests(timingCtx, eventPort, func(request eventRequest, _ time.Time) error {
+				command, err := decodePlaybackEvent(request)
+				if err == nil && command["type"] == "sendMediaRemoteCommand" {
+					receivePlaybackMediaRemote(command, bufferedControls)
+				}
+				return err
+			})
+		} else {
+			event, err = client.connectEventChannel(timingCtx, eventPort, nil, nil)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -258,6 +270,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	return &AudioOnlySession{
 		client: client, stream: stream, buffered: buffered, timing: timing, event: event, uri: uri, airPlay2: true, releaseClock: releaseClock,
 		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: !cfg.Buffered,
+		bufferedControls: bufferedControls,
 		playback: audioPlayback{
 			now: time.Now, timingProtocol: timingProtocol, clockAt: clockAt,
 			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,

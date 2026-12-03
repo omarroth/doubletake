@@ -227,6 +227,8 @@ For audio-only playback from a local file or URL, use
 `doubletake -target RECEIVER_IP -no-video -video-source ./clip.flac`.
 This uses buffered AirPlay 2 ALAC and requires a PTP-capable receiver that
 advertises buffered ALAC. The sender needs permission to bind UDP 319 and 320.
+In a terminal, **Space** or **p** pauses and resumes, **i** shows status,
+and **q** stops.
 
 ## Apple TV remote
 
