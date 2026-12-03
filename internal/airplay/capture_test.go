@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -496,24 +497,36 @@ func TestPortalStreamSource(t *testing.T) {
 	}
 }
 
-func TestVbvBufferKbit(t *testing.T) {
+func TestX264VBVBufferMillis(t *testing.T) {
 	tests := []struct {
 		name    string
 		bitrate int
 		fps     int
 		want    int
 	}{
-		{"invalid returns default", 0, 30, 300},
-		{"low bitrate clamps to floor", 1800, 30, 200},
-		{"1080p30 auto bitrate", 4147, 30, 276},
-		{"high bitrate 60fps", 12000, 60, 400},
+		{"low bitrate keeps the 200 kbit floor", 1800, 30, 111},
+		{"1080p30 auto bitrate", 4147, 30, 67},
+		{"high bitrate at 60 fps", 25000, 60, 33},
+		{"clamp to x264enc property range", 1, 60, 10000},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := vbvBufferKbit(tt.bitrate, tt.fps); got != tt.want {
-				t.Fatalf("vbvBufferKbit(%d, %d) = %d, want %d", tt.bitrate, tt.fps, got, tt.want)
+			if got := x264VBVBufferMillis(tt.bitrate, tt.fps); got != tt.want {
+				t.Fatalf("x264VBVBufferMillis(%d, %d) = %d, want %d", tt.bitrate, tt.fps, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestX264EncoderUsesVBVMilliseconds(t *testing.T) {
+	encoder, err := detectGstEncoderWithProbe(CaptureConfig{
+		FPS: 60, Bitrate: 25000, HWAccel: "none",
+	}, func(name string) bool { return name == "x264enc" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(encoder.parts, "vbv-buf-capacity=33") {
+		t.Fatalf("x264enc parameters = %v, want vbv-buf-capacity=33", encoder.parts)
 	}
 }
 

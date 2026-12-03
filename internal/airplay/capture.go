@@ -2170,7 +2170,6 @@ func selectGstEncoderWithProbe(cfg CaptureConfig, hasElement func(string) bool, 
 		return selectGstHEVCEncoder(cfg, hasElement, announce, hwaccel, bitrate, keyframeInterval)
 	}
 
-	vbvBuf := vbvBufferKbit(bitrate, fps)
 	maxrate := bitrate + bitrate/4 // allow 25% overshoot on peaks
 	// Prefer the established hardware backends before Vulkan. Some Vulkan
 	// encoder/driver combinations fail during in-process pipeline shutdown.
@@ -2259,7 +2258,7 @@ func selectGstEncoderWithProbe(cfg CaptureConfig, hasElement func(string) bool, 
 				"tune=zerolatency",
 				"speed-preset=superfast",
 				fmt.Sprintf("bitrate=%d", bitrate),
-				fmt.Sprintf("vbv-buf-capacity=%d", vbvBuf),
+				fmt.Sprintf("vbv-buf-capacity=%d", x264VBVBufferMillis(bitrate, fps)),
 				fmt.Sprintf("key-int-max=%d", keyframeInterval),
 				"pass=0",
 				fmt.Sprintf("option-string=vbv-maxrate=%d", maxrate),
@@ -2479,19 +2478,12 @@ func keyframeIntervalFrames(fps int) int {
 	return max(1, (fps+1)/2)
 }
 
-// vbvBufferKbit returns the x264 VBV buffer size in kbit for the given bitrate
-// and FPS. Sized at ~2 frames of data — enough headroom for the encoder to
-// handle scene changes without severe quality oscillation, but tight enough to
-// prevent large burst spikes that choke Wi-Fi links.
-func vbvBufferKbit(bitrateKbps, fps int) int {
-	if bitrateKbps <= 0 || fps <= 0 {
-		return 300
-	}
-	vbv := bitrateKbps * 2 / fps
-	if vbv < 200 {
-		return 200
-	}
-	return vbv
+// x264enc sizes its VBV buffer in milliseconds. Allow two frames of data
+// with a 200 kbit floor to give scene changes room at low bitrates.
+func x264VBVBufferMillis(bitrateKbps, fps int) int {
+	frameBudget := (2000 + fps/2) / fps
+	floorBudget := (200_000 + bitrateKbps/2) / bitrateKbps
+	return min(10_000, max(1, frameBudget, floorBudget))
 }
 
 type screenCastPortalSession struct {
