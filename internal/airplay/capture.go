@@ -37,9 +37,9 @@ type CaptureConfig struct {
 	MaxWidth  int
 	MaxHeight int
 
-	X11WindowID   uint64
-	X11WindowName string
-	WaylandSource WaylandSource
+	X11WindowID    uint64
+	X11WindowName  string
+	VirtualDisplay bool
 
 	ShowCursor bool // show the mouse cursor in the captured video (Wayland and X11)
 
@@ -261,15 +261,12 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 	if err := ValidateHWAccel(cfg.HWAccel); err != nil {
 		return nil, err
 	}
-	if _, err := ParseWaylandSource(string(cfg.WaylandSource)); err != nil {
-		return nil, err
-	}
-	if cfg.WaylandSource != "" {
+	if cfg.VirtualDisplay {
 		if cfg.MediaSource != "" || cfg.X11WindowID != 0 || cfg.X11WindowName != "" {
-			return nil, fmt.Errorf("a Wayland source cannot be combined with a media source or an X11 window")
+			return nil, fmt.Errorf("a virtual display cannot be combined with a media source or an X11 window")
 		}
-		if runtime.GOOS != "linux" || os.Getenv("WAYLAND_DISPLAY") == "" || !HasInProcessGStreamer() {
-			return nil, fmt.Errorf("Wayland source selection requires Linux, a Wayland session, and GStreamer")
+		if err := ValidateVirtualDisplay(); err != nil {
+			return nil, err
 		}
 	}
 	if !HasInProcessGStreamer() {
@@ -359,7 +356,7 @@ func PrepareCapture(ctx context.Context, cfg CaptureConfig) (*CapturePreparation
 	if err := probeWaylandDisplay(ctx, os.Getenv("WAYLAND_DISPLAY")); err != nil {
 		return nil, err
 	}
-	nodeID, pwFd, portal, restoreToken, err := requestScreencast(ctx, cfg.WaylandSource, cfg.RestoreToken, cfg.ShowCursor, &preparation.streamSize, func(source SourceInfo) {
+	nodeID, pwFd, portal, restoreToken, err := requestScreencast(ctx, cfg.VirtualDisplay, cfg.RestoreToken, cfg.ShowCursor, &preparation.streamSize, func(source SourceInfo) {
 		preparation.source = source
 		preparation.hasSource = true
 		if cfg.OnSource != nil {
@@ -2591,18 +2588,18 @@ func normalizeContext(ctx context.Context) context.Context {
 // permission and returns a PipeWire node ID, an fd for the portal's PipeWire remote,
 // the retained portal session (which must stay open for capture and retries), and a
 // fresh restore token when the portal grants persistence.
-func requestScreencast(ctx context.Context, source WaylandSource, restoreToken string, showCursor bool, dimensions *[2]int, onSource func(SourceInfo)) (uint32, *os.File, pipeWirePortalSession, string, error) {
+func requestScreencast(ctx context.Context, virtualDisplay bool, restoreToken string, showCursor bool, dimensions *[2]int, onSource func(SourceInfo)) (uint32, *os.File, pipeWirePortalSession, string, error) {
 	ctx = normalizeContext(ctx)
 	conn, err := dbus.ConnectSessionBus()
 	if err != nil {
 		return 0, nil, nil, "", fmt.Errorf("connect session bus: %w", err)
 	}
-	return requestScreencastOnBus(ctx, conn, source, restoreToken, showCursor, dimensions, onSource)
+	return requestScreencastOnBus(ctx, conn, virtualDisplay, restoreToken, showCursor, dimensions, onSource)
 }
 
 // requestScreencastOnBus owns conn. A successful request transfers it to the
 // portal session, which keeps the PipeWire stream authorized until Close.
-func requestScreencastOnBus(ctx context.Context, conn *dbus.Conn, source WaylandSource, restoreToken string, showCursor bool, dimensions *[2]int, onSource func(SourceInfo)) (uint32, *os.File, pipeWirePortalSession, string, error) {
+func requestScreencastOnBus(ctx context.Context, conn *dbus.Conn, virtualDisplay bool, restoreToken string, showCursor bool, dimensions *[2]int, onSource func(SourceInfo)) (uint32, *os.File, pipeWirePortalSession, string, error) {
 	connTransferred := false
 	defer func() {
 		if !connTransferred {
@@ -2611,7 +2608,8 @@ func requestScreencastOnBus(ctx context.Context, conn *dbus.Conn, source Wayland
 	}()
 
 	portalObject := conn.Object(portalBusName, portalObjectPath)
-	if err := source.checkPortal(ctx, portalObject); err != nil {
+	sourceTypes, err := screenCastSourceTypes(ctx, portalObject, virtualDisplay)
+	if err != nil {
 		return 0, nil, nil, "", err
 	}
 	portalVersion := screenCastPortalVersion(ctx, portalObject)
@@ -2675,7 +2673,7 @@ func requestScreencastOnBus(ctx context.Context, conn *dbus.Conn, source Wayland
 	if err != nil {
 		return 0, nil, nil, "", err
 	}
-	selectOpts := source.selectionOptions(selectToken, restoreToken, portalVersion, cursorMode)
+	selectOpts := screenCastSelectionOptions(selectToken, restoreToken, sourceTypes, portalVersion, cursorMode)
 
 	selectCtx, cancelSelect := context.WithTimeout(ctx, portalControlPhaseTimeout)
 	_, err = performPortalRequest(selectCtx, conn, selectPath, portalMethodTimeout,
@@ -2726,7 +2724,7 @@ func requestScreencastOnBus(ctx context.Context, conn *dbus.Conn, source Wayland
 	}
 
 	newRestoreToken := ""
-	if variant, ok := startResult["restore_token"]; ok && source.portalType() == portalMonitor {
+	if variant, ok := startResult["restore_token"]; ok && !virtualDisplay {
 		value, ok := variant.Value().(string)
 		if !ok {
 			return 0, nil, nil, "", fmt.Errorf("unexpected restore token type: %T", variant.Value())
@@ -2775,7 +2773,7 @@ func requestScreencastOnBus(ctx context.Context, conn *dbus.Conn, source Wayland
 		}
 	}
 
-	if err := source.checkStream(streamProperties); err != nil {
+	if err := validateScreenCastStream(streamProperties, sourceTypes); err != nil {
 		return 0, nil, nil, "", err
 	}
 	if dimensions != nil {

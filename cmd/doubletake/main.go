@@ -139,7 +139,7 @@ func main() {
 	hwaccel := flag.String("hwaccel", "auto", "Encoder: auto, nvenc, vaapi, v4l2, openh264, none (x264/x265)")
 	videoCodec := flag.String("video-codec", "auto", "Screen codec: auto, h264, or hevc (auto selects the highest usable receiver mode)")
 	testMode := flag.Bool("test", false, "Use synthetic video instead of screen capture for debugging")
-	videoSource := flag.String("video-source", "", "Play media from a file, HTTP(S) URL, or - for stdin (requires a GStreamer build)")
+	videoSource := flag.String("video-source", "", "Share an extended desktop (virtual), or play media from a file, HTTP(S) URL, or - for stdin")
 	playURL := flag.String("play-url", "", "Play an HTTP(S) URL directly on the AirPlay receiver")
 	audioSource := flag.String("audio-source", string(airplay.DefaultAudioSource), "Desktop audio source: monitor (copy default output) or output (selectable doubletake output)")
 	noAudio := flag.Bool("no-audio", false, "Disable audio streaming")
@@ -150,7 +150,6 @@ func main() {
 	socketPath := flag.String("socket", daemon.DefaultSocketPath(), "Unix socket path for daemon control interface")
 	x11WindowID := flag.String("x11-window-id", "", "X11 window id to capture, decimal or 0xhex")
 	x11WindowName := flag.String("x11-window-name", "", "X11 window name to capture; prefer -x11-window-id")
-	waylandSource := flag.String("wayland-source", "", "Wayland portal source: monitor, window, or virtual")
 	noCursor := flag.Bool("no-cursor", false, "Don't show the mouse cursor in the captured video")
 	flag.Parse()
 	if *showVersion {
@@ -160,13 +159,7 @@ func main() {
 	if *noVideo && *noAudio {
 		log.Fatal("-no-video and -no-audio cannot be used together")
 	}
-	portalSource, err := airplay.ParseWaylandSource(*waylandSource)
-	if err != nil {
-		log.Fatal(err)
-	}
-	if portalSource != "" && (*testMode || *noVideo || *playURL != "" || *videoSource != "" || *x11WindowID != "" || *x11WindowName != "") {
-		log.Fatal("-wayland-source requires Wayland desktop video capture")
-	}
+	virtualDisplay := *videoSource == airplay.VirtualVideoSource
 	switch *fairPlayVersion {
 	case airplay.FairPlayAuto, airplay.FairPlayV2, airplay.FairPlayV3:
 	default:
@@ -181,7 +174,15 @@ func main() {
 			log.Fatal("-play-url requires a direct playback session and cannot be combined with capture options")
 		}
 	}
-	if *videoSource != "" {
+	if virtualDisplay {
+		if *testMode || *noVideo || *x11WindowID != "" || *x11WindowName != "" {
+			log.Fatal("-video-source virtual requires desktop video capture")
+		}
+		if err := airplay.ValidateVirtualDisplay(); err != nil {
+			log.Fatal(err)
+		}
+		*videoSource = "" // A virtual desktop uses the live audio and video paths.
+	} else if *videoSource != "" {
 		if !airplay.HasInProcessGStreamer() {
 			log.Fatal(airplay.ErrMediaPlaybackRequiresGStreamer)
 		}
@@ -251,27 +252,27 @@ func main() {
 
 	if *daemonize {
 		runDaemon(daemon.Config{
-			SocketPath:    *socketPath,
-			CredFile:      *credFile,
-			CredBackend:   *credBackend,
-			FPS:           *fps,
-			TargetWidth:   targetVideo.width,
-			TargetHeight:  targetVideo.height,
-			Bitrate:       *bitrate,
-			PortMin:       portMin,
-			PortMax:       portMax,
-			HWAccel:       *hwaccel,
-			VideoCodec:    airplay.VideoCodec(*videoCodec),
-			MirrorNTP:     *mirrorTiming == "ntp",
-			FPVersion:     *fairPlayVersion,
-			Debug:         *debug,
-			TestMode:      *testMode,
-			NoAudio:       *noAudio,
-			NoVideo:       *noVideo,
-			AudioSource:   airplay.AudioSource(*audioSource),
-			ShowCursor:    !*noCursor,
-			WaylandSource: portalSource,
-			Code:          credential,
+			SocketPath:     *socketPath,
+			CredFile:       *credFile,
+			CredBackend:    *credBackend,
+			FPS:            *fps,
+			TargetWidth:    targetVideo.width,
+			TargetHeight:   targetVideo.height,
+			Bitrate:        *bitrate,
+			PortMin:        portMin,
+			PortMax:        portMax,
+			HWAccel:        *hwaccel,
+			VideoCodec:     airplay.VideoCodec(*videoCodec),
+			MirrorNTP:      *mirrorTiming == "ntp",
+			FPVersion:      *fairPlayVersion,
+			Debug:          *debug,
+			TestMode:       *testMode,
+			NoAudio:        *noAudio,
+			NoVideo:        *noVideo,
+			AudioSource:    airplay.AudioSource(*audioSource),
+			ShowCursor:     !*noCursor,
+			VirtualDisplay: virtualDisplay,
+			Code:           credential,
 		})
 		return
 	}
@@ -335,8 +336,8 @@ func main() {
 	}
 
 	runAudioOnly := func(device airplay.AirPlayDevice) {
-		if portalSource != "" {
-			log.Fatal("-wayland-source requires a video receiver")
+		if virtualDisplay {
+			log.Fatal("-video-source virtual requires a video receiver")
 		}
 		if device.AudioOnlyPort() == 0 {
 			log.Fatalf("%s does not advertise a supported audio-only endpoint", device.Name)
@@ -640,15 +641,15 @@ func main() {
 	// information. Some current receivers omit displays before that session
 	// exists; committing the pipeline earlier silently selects the 720p fallback.
 	captureCfg := airplay.CaptureConfig{
-		FPS:           *fps,
-		Bitrate:       *bitrate,
-		HWAccel:       *hwaccel,
-		VideoCodec:    airplay.VideoCodec(*videoCodec),
-		MediaSource:   *videoSource,
-		X11WindowID:   xid,
-		X11WindowName: *x11WindowName,
-		WaylandSource: portalSource,
-		ShowCursor:    !*noCursor,
+		FPS:            *fps,
+		Bitrate:        *bitrate,
+		HWAccel:        *hwaccel,
+		VideoCodec:     airplay.VideoCodec(*videoCodec),
+		MediaSource:    *videoSource,
+		X11WindowID:    xid,
+		X11WindowName:  *x11WindowName,
+		VirtualDisplay: virtualDisplay,
+		ShowCursor:     !*noCursor,
 	}
 	if *testMode {
 		if *noAudio {

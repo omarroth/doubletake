@@ -129,6 +129,9 @@ i shows playback status, and q stops. Seeking depends on the receiver and
 the media.
 .TP
 .B \-video-source \fISOURCE\fR
+Use \fBvirtual\fR to extend the desktop on a Wayland session with a
+compatible screencast portal. This source can also be set at daemon startup.
+.IP
 Play video and audio from a local file or a direct HTTP(S) media URL.
 Requires a GStreamer-enabled sender.
 Use \fB\-video-source \-\fR with \fB\-target\fR to
@@ -139,7 +142,7 @@ buffered audio playback on a receiver that advertises AirPlay 2 buffered ALAC
 and PTP. The sender needs permission to bind UDP ports 319 and 320.
 In a terminal, Space or p pauses or resumes buffered audio, i shows status,
 and q stops.
-For daemon mode, use \fBdoubletake ctl play\fR.
+For media playback in daemon mode, use \fBdoubletake ctl play\fR.
 .TP
 .B \-no-audio
 Disable audio for video-only mirroring. Audio-only receivers require audio.
@@ -190,12 +193,6 @@ only with X11 capture.
 Capture one X11 window by name. Window IDs are unambiguous, so prefer
 .B \-x11-window-id
 when available.
-.TP
-.B \-wayland-source \fImonitor|window|virtual\fR
-Choose the source in the Wayland screencast portal. Use \fBwindow\fR to
-share one application window or \fBvirtual\fR to request an extended
-desktop. The portal must advertise the selected source type. In daemon
-mode this option applies to desktop mirroring sessions.
 .TP
 .B \-no-cursor
 Omit the pointer from screen capture.

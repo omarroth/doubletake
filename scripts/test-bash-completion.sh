@@ -61,6 +61,8 @@ complete_line _doubletake 'doubletake -audio-source m' doubletake -audio-source 
 expect monitor
 complete_line _doubletake 'doubletake --audio-source=o' doubletake --audio-source = o
 expect output
+complete_line _doubletake 'doubletake --video-source=vir' doubletake --video-source = vir
+expect virtual
 complete_line _doubletake 'doubletake --no-v' doubletake --no-v
 expect --no-video
 complete_line _doubletake 'doubletake -cred-backend k' doubletake -cred-backend k

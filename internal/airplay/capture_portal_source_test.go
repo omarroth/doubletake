@@ -16,18 +16,22 @@ import (
 func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
-		source     WaylandSource
+		virtual    bool
 		advertised uint32
+		requested  uint32
 		returned   uint32
 		cursor     uint32
 		dimensions [2]int
 		wantError  string
 	}{
-		{"window", WaylandSourceWindow, 3, 2, portalCursorEmbedded, [2]int{}, ""},
-		{"virtual", WaylandSourceVirtual, 7, 4, portalCursorEmbedded, [2]int{640, 480}, ""},
-		{"hidden cursor only", WaylandSourceWindow, 3, 2, 0, [2]int{640, 480}, ""},
-		{"monitor-only backend", WaylandSourceWindow, 1, 1, portalCursorEmbedded, [2]int{}, "does not support window capture"},
-		{"source mismatch", WaylandSourceWindow, 3, 1, portalCursorEmbedded, [2]int{}, "returned source type"},
+		{"window selected in picker", false, 7, 3, 2, portalCursorEmbedded, [2]int{}, ""},
+		{"monitor selected in picker", false, 7, 3, 1, portalCursorEmbedded, [2]int{640, 480}, ""},
+		{"monitor-only backend", false, 1, 1, 1, portalCursorEmbedded, [2]int{}, ""},
+		{"legacy monitor backend", false, 0, 1, 1, portalCursorEmbedded, [2]int{}, ""},
+		{"virtual", true, 7, 4, 4, portalCursorEmbedded, [2]int{640, 480}, ""},
+		{"hidden cursor only", false, 3, 3, 2, 0, [2]int{640, 480}, ""},
+		{"unsupported virtual display", true, 1, 0, 0, portalCursorEmbedded, [2]int{}, "does not support virtual display"},
+		{"virtual source mismatch", true, 7, 4, 1, portalCursorEmbedded, [2]int{}, "returned source type"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service, client := startPrivatePortalBus(t)
@@ -59,6 +63,9 @@ func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 			properties := map[string]interface{}{"Get": func(_ string, property string) (dbus.Variant, *dbus.Error) {
 				switch property {
 				case "AvailableSourceTypes":
+					if tc.advertised == 0 {
+						return dbus.Variant{}, dbus.MakeFailedError(fmt.Errorf("property unavailable"))
+					}
 					return dbus.MakeVariant(tc.advertised), nil
 				case "version":
 					return dbus.MakeVariant(uint32(4)), nil
@@ -96,7 +103,7 @@ func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 					}
 					return emit(options, map[string]dbus.Variant{
 						"streams":       dbus.MakeVariant([]stream{{77, properties}}),
-						"restore_token": dbus.MakeVariant("unexpected-window-token"),
+						"restore_token": dbus.MakeVariant("new-token"),
 					})
 				},
 				"OpenPipeWireRemote": func(_ dbus.ObjectPath, _ map[string]dbus.Variant) (dbus.UnixFD, *dbus.Error) {
@@ -114,15 +121,15 @@ func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 			defer cancel()
 			var dims [2]int
 			var info SourceInfo
-			id, pipe, session, token, err := requestScreencastOnBus(ctx, client, tc.source, "saved-monitor-token", true, &dims, func(source SourceInfo) { info = source })
+			id, pipe, session, token, err := requestScreencastOnBus(ctx, client, tc.virtual, "saved-token", true, &dims, func(source SourceInfo) { info = source })
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) || opened.Load() || info.Type != 0 {
 					t.Fatalf("capture validation returned %v, opened pipe=%t, source=%+v", err, opened.Load(), info)
 				}
-				if tc.advertised == 1 && created.Load() {
+				if tc.requested == 0 && created.Load() {
 					t.Fatal("unsupported request opened a portal session")
 				}
-				if tc.returned == 1 && tc.advertised == 3 && closed.calls.Load() != 1 {
+				if tc.requested != 0 && closed.calls.Load() != 1 {
 					t.Fatal("source mismatch left the portal session open")
 				}
 				return
@@ -133,14 +140,18 @@ func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 			defer pipe.Close()
 			defer session.Close()
 			options := <-selected
-			if options["types"].Value() != tc.returned || options["multiple"].Value() != false {
+			if options["types"].Value() != tc.requested || options["multiple"].Value() != false {
 				t.Fatalf("unexpected source options %+v", options)
 			}
 			if cursor, ok := options["cursor_mode"]; ok != (tc.cursor != 0) || (ok && cursor.Value() != tc.cursor) {
 				t.Fatalf("unexpected cursor option %v, want %d (zero means omitted)", cursor, tc.cursor)
 			}
-			if options["persist_mode"].Value() != nil || options["restore_token"].Value() != nil || token != "" {
-				t.Fatal("window or virtual session reused monitor persistence")
+			if tc.virtual {
+				if options["persist_mode"].Value() != nil || options["restore_token"].Value() != nil || token != "" {
+					t.Fatal("virtual session used desktop persistence")
+				}
+			} else if options["persist_mode"].Value() != uint32(2) || options["restore_token"].Value() != "saved-token" || token != "new-token" {
+				t.Fatal("desktop session did not preserve the portal selection")
 			}
 			if id != 77 || info.Type != tc.returned || dims != tc.dimensions {
 				t.Fatalf("portal node=%d source=%+v dimensions=%v", id, info, dims)
@@ -153,12 +164,12 @@ func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 }
 
 func TestWaylandPortalMonitorRestoreOptions(t *testing.T) {
-	options := WaylandSourceMonitor.selectionOptions("request", "saved-monitor", 4, portalCursorHidden)
+	options := screenCastSelectionOptions("request", "saved-monitor", portalMonitor, 4, portalCursorHidden)
 	if options["types"].Value() != uint32(1) || options["persist_mode"].Value() != uint32(2) ||
 		options["restore_token"].Value() != "saved-monitor" || options["cursor_mode"].Value() != uint32(1) {
 		t.Fatalf("monitor selection did not preserve restore and cursor options: %v", options)
 	}
-	if _, ok := WaylandSourceMonitor.selectionOptions("request", "old", 3, portalCursorEmbedded)["restore_token"]; ok {
+	if _, ok := screenCastSelectionOptions("request", "old", portalMonitor, 3, portalCursorEmbedded)["restore_token"]; ok {
 		t.Fatal("sent a restore token to a portal without persistence support")
 	}
 }

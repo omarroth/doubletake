@@ -3,19 +3,16 @@ package airplay
 import (
 	"context"
 	"fmt"
+	"os"
+	"runtime"
 
 	"github.com/godbus/dbus/v5"
 )
 
-// WaylandSource selects the kind of source shown in the ScreenCast picker.
-// An empty value uses the normal desktop backend selection and monitor picker.
-type WaylandSource string
+// VirtualVideoSource is the CLI value for live extended-desktop capture.
+const VirtualVideoSource = "virtual"
 
 const (
-	WaylandSourceMonitor WaylandSource = "monitor"
-	WaylandSourceWindow  WaylandSource = "window"
-	WaylandSourceVirtual WaylandSource = "virtual"
-
 	portalMonitor uint32 = 1
 	portalWindow  uint32 = 2
 	portalVirtual uint32 = 4
@@ -24,49 +21,39 @@ const (
 	portalCursorEmbedded uint32 = 2
 )
 
-func ParseWaylandSource(value string) (WaylandSource, error) {
-	source := WaylandSource(value)
-	switch source {
-	case "", WaylandSourceMonitor, WaylandSourceWindow, WaylandSourceVirtual:
-		return source, nil
-	default:
-		return "", fmt.Errorf("invalid Wayland source %q (use monitor, window, or virtual)", value)
-	}
-}
-
-func (s WaylandSource) portalType() uint32 {
-	switch s {
-	case WaylandSourceWindow:
-		return portalWindow
-	case WaylandSourceVirtual:
-		return portalVirtual
-	default:
-		return portalMonitor
-	}
-}
-
-func (s WaylandSource) checkPortal(ctx context.Context, portal dbus.BusObject) error {
-	if s == "" {
-		return nil
-	}
-	types, err := screenCastPortalUint32(ctx, portal, "AvailableSourceTypes")
-	if err != nil {
-		return fmt.Errorf("read screencast portal source types: %w", err)
-	}
-	if types&s.portalType() == 0 {
-		return fmt.Errorf("the screencast portal does not support %s capture", s)
+func ValidateVirtualDisplay() error {
+	if runtime.GOOS != "linux" || os.Getenv("WAYLAND_DISPLAY") == "" || !HasInProcessGStreamer() {
+		return fmt.Errorf("virtual display capture requires a Wayland session with GStreamer and a compatible screencast portal")
 	}
 	return nil
 }
 
-func (s WaylandSource) checkStream(properties map[string]dbus.Variant) error {
-	if s == "" {
-		return nil
+func screenCastSourceTypes(ctx context.Context, portal dbus.BusObject, virtualDisplay bool) (uint32, error) {
+	types, err := screenCastPortalUint32(ctx, portal, "AvailableSourceTypes")
+	if virtualDisplay {
+		if err != nil {
+			return 0, fmt.Errorf("read screencast portal source types: %w", err)
+		}
+		if types&portalVirtual == 0 {
+			return 0, fmt.Errorf("the screencast portal does not support virtual display capture")
+		}
+		return portalVirtual, nil
 	}
+	if err != nil {
+		return portalMonitor, nil // Older portals may omit this property.
+	}
+	types &= portalMonitor | portalWindow
+	if types == 0 {
+		return 0, fmt.Errorf("the screencast portal does not support monitor or window capture")
+	}
+	return types, nil
+}
+
+func validateScreenCastStream(properties map[string]dbus.Variant, requestedTypes uint32) error {
 	if value, ok := properties["source_type"]; ok {
 		actual, valid := value.Value().(uint32)
-		if !valid || actual != s.portalType() {
-			return fmt.Errorf("screencast portal returned source type %v for %s capture", value.Value(), s)
+		if !valid || (actual != portalMonitor && actual != portalWindow && actual != portalVirtual) || actual&requestedTypes == 0 {
+			return fmt.Errorf("screencast portal returned source type %v outside the requested types %#x", value.Value(), requestedTypes)
 		}
 	}
 	return nil
@@ -89,16 +76,16 @@ func screenCastCursorMode(ctx context.Context, portal dbus.BusObject, version ui
 	return cursor
 }
 
-func (s WaylandSource) selectionOptions(handle, restoreToken string, portalVersion, cursorMode uint32) map[string]dbus.Variant {
+func screenCastSelectionOptions(handle, restoreToken string, sourceTypes, portalVersion, cursorMode uint32) map[string]dbus.Variant {
 	options := map[string]dbus.Variant{
 		"handle_token": dbus.MakeVariant(handle),
-		"types":        dbus.MakeVariant(s.portalType()),
+		"types":        dbus.MakeVariant(sourceTypes),
 		"multiple":     dbus.MakeVariant(false),
 	}
 	if cursorMode != 0 {
 		options["cursor_mode"] = dbus.MakeVariant(cursorMode)
 	}
-	if portalVersion >= 4 && s.portalType() == portalMonitor {
+	if portalVersion >= 4 && sourceTypes != portalVirtual {
 		options["persist_mode"] = dbus.MakeVariant(uint32(2))
 		if restoreToken != "" {
 			options["restore_token"] = dbus.MakeVariant(restoreToken)
