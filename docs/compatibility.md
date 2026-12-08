@@ -16,6 +16,7 @@ and drivers; the same binary can use software encoding with `-hwaccel none`.
 | Roku Streaming Stick 4K | 3820R2 |
 | Roku TV | K844X |
 | Samsung TV | TU8300 Series 4K UHD |
+| Samsung TV (2025, AirTunes 377.40.00) | UN43U8000FDXZA; start in about 1 s with `-timing ntp` |
 | TCL Roku TV | 55R617 / 7120X |
 | TCL TV | 55Q6C |
 | Hisense TV | 55H5BR, 55A6QU |
