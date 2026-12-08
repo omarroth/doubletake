@@ -374,7 +374,7 @@ type AirPlayClient struct {
 	transientSetup bool
 	// A transient HAP identity is scoped to its original control connection.
 	pairedTransient bool
-	ntpFallback     bool // live PTP negotiation failed on this client
+	ntpFallback     bool // live PTP negotiation failed, or ForceNTPTiming
 
 	// Encryption state after pair-verify
 	encrypted     bool
@@ -413,6 +413,14 @@ func NewAirPlayClient(host string, port int) *AirPlayClient {
 		PairingID: generateUUID(),
 		pairType:  pairingTypeScreenCapture,
 	}
+}
+
+// ForceNTPTiming makes mirroring sessions use NTP even when the receiver
+// advertises PTP. Some receivers accept PTP SETUP without ever supplying a
+// clock and are slow to recover from the abandoned session, which makes the
+// automatic PTP-to-NTP fallback take tens of seconds.
+func (c *AirPlayClient) ForceNTPTiming() {
+	c.ntpFallback = true
 }
 
 // NewAirPlayClientForDevice creates a client seeded with the complete mDNS

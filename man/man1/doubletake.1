@@ -106,6 +106,13 @@ In daemon mode, the first live stream defaults to 250 ms for mirroring or
 2 seconds for direct audio. New live streams use the active group's lead.
 A nonzero value sets a common lead at startup, subject to receiver support.
 .TP
+.B \-timing \fIMODE\fR
+Mirroring clock protocol: \fBauto\fR (default) uses PTP when the receiver
+advertises it and falls back to NTP if PTP setup yields no clock;
+\fBntp\fR skips PTP. Some TVs (for example AirTunes 377.40.x on LG and
+Samsung) advertise PTP but never supply a clock, then restart their AirPlay
+service, so the automatic fallback can take about 30 seconds there.
+.TP
 .B \-video-source \fISOURCE\fR
 Play video and audio from a local file or a direct HTTP(S) media URL.
 Requires a GStreamer-enabled sender.
