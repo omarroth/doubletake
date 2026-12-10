@@ -14,16 +14,21 @@
 
 let
   gstPlugins = with gst_all_1; [
+    # Core elements such as queue; the default output (bin) ships no plugins
+    gstreamer.out
     gst-plugins-base
     gst-plugins-good
     gst-plugins-bad
     gst-plugins-ugly
     gst-libav
-  ];
+  ] ++ [ pipewire ];
 in
 buildGoModule {
   pname = "doubletake";
   inherit version src;
+
+  # Shared with the dev shell so both find the same plugins
+  passthru = { inherit gstPlugins; };
 
   # Run `nix build` with lib.fakeHash and copy the reported hash here after go.mod/go.sum change.
   vendorHash = "sha256-XOUpy/2uNOSMgAmxc7ZcjXWKn90Owswm+buAoZSaE54=";
@@ -64,7 +69,7 @@ buildGoModule {
   postFixup = ''
     wrapProgram $out/bin/doubletake \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ fdk_aac libpulseaudio pipewire ]} \
-      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPath "lib/gstreamer-1.0" (gstPlugins ++ [ pipewire ])}
+      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : ${lib.makeSearchPath "lib/gstreamer-1.0" gstPlugins}
   '';
 
   meta = {
