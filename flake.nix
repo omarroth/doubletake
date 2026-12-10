@@ -22,12 +22,16 @@
         doubletake = self.packages.${final.stdenv.hostPlatform.system}.doubletake;
       };
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.doubletake ];
-          packages = [ pkgs.go pkgs.gst_all_1.gst-plugins-good pkgs.gst_all_1.gst-plugins-bad ];
-          LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.fdk_aac ];
-        };
-      });
+      devShells = forAllSystems (pkgs:
+        let
+          inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) doubletake;
+        in
+        {
+          default = pkgs.mkShell {
+            inputsFrom = [ doubletake ];
+            packages = [ pkgs.go ] ++ doubletake.gstPlugins;
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.fdk_aac ];
+          };
+        });
     };
 }
