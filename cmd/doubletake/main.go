@@ -133,6 +133,7 @@ func main() {
 	targetLatencyMs := flag.Int("target-latency-ms", 0, "Joint audio/video playout latency in milliseconds (0 = connection profile; daemon mirrors use 250 ms and direct audio uses 2 s)")
 	hwaccel := flag.String("hwaccel", "auto", "Encoder: auto, nvenc, vaapi, v4l2, openh264, none (x264/x265)")
 	videoCodec := flag.String("video-codec", "auto", "Screen codec: auto, h264, or hevc (auto selects the highest usable receiver mode)")
+	timingProtocol := flag.String("timing", "auto", "Mirroring timing protocol: auto, ntp, or ptp")
 	testMode := flag.Bool("test", false, "Use synthetic video instead of screen capture for debugging")
 	videoSource := flag.String("video-source", "", "Play media from a file, HTTP(S) URL, or - for stdin (requires a GStreamer build)")
 	audioSource := flag.String("audio-source", string(airplay.DefaultAudioSource), "Desktop audio source: monitor (copy default output) or output (selectable doubletake output)")
@@ -180,6 +181,9 @@ func main() {
 	}
 	if err := airplay.ValidateVideoCodec(*videoCodec); err != nil {
 		log.Fatalf("invalid -video-codec: %v", err)
+	}
+	if err := airplay.ValidateTimingProtocol(*timingProtocol); err != nil {
+		log.Fatalf("invalid -timing: %v", err)
 	}
 	if err := airplay.ValidateAudioSource(*audioSource); err != nil {
 		log.Fatalf("invalid -audio-source: %v", err)
@@ -231,6 +235,7 @@ func main() {
 			PortMax:      portMax,
 			HWAccel:      *hwaccel,
 			VideoCodec:   airplay.VideoCodec(*videoCodec),
+			Timing:       *timingProtocol,
 			Debug:        *debug,
 			TestMode:     *testMode,
 			NoAudio:      *noAudio,
@@ -577,6 +582,7 @@ func main() {
 		TargetHeight: targetVideo.height,
 		Bitrate:      *bitrate,
 		VideoCodec:   airplay.VideoCodec(*videoCodec),
+		Timing:       *timingProtocol,
 		NoAudio:      *noAudio,
 		PortMin:      portMin,
 		PortMax:      portMax,

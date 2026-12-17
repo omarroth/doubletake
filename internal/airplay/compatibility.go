@@ -232,3 +232,13 @@ func compareVersion(aMajor, aMinor, aPatch, bMajor, bMinor, bPatch int) int {
 func (p receiverCompatibility) fairPlayOnSessionRoot() bool {
 	return p.fairPlayRoots == fairPlaySessionRoot
 }
+
+// ValidateTimingProtocol checks a command/config timing protocol selector.
+func ValidateTimingProtocol(timing string) error {
+	switch strings.ToLower(strings.TrimSpace(timing)) {
+	case "", "auto", "ntp", "ptp":
+		return nil
+	default:
+		return fmt.Errorf("unknown timing protocol %q (want auto, ntp, or ptp)", timing)
+	}
+}
