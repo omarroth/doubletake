@@ -1450,6 +1450,7 @@ type StreamConfig struct {
 	TargetHeight           int
 	Bitrate                int        // Video bitrate in kbps
 	VideoCodec             VideoCodec // empty/h264, auto (highest usable), or explicitly requested hevc
+	Timing                 string     // "", "auto", "ntp", or "ptp"
 	AutomaticHEVCAvailable bool       // local measured 4K HEVC path passed its production preflight
 	// PreferredAudioCodec prefers a shared encoder when its format is offered.
 	// Zero uses the ordinary receiver negotiation.
