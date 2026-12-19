@@ -34,7 +34,10 @@ const (
 
 	failedMirrorSetupTeardownTimeout = 2 * time.Second
 	asyncPTPClockWaitTimeout         = 2 * time.Second
-	receiverVolumeRequestTimeout     = 3 * time.Second
+	// senderPTPClockLockTimeout bounds the wait for a receiver to lock to the
+	// sender grandmaster; WaitPeerReady itself needs ptpClockLockInterval.
+	senderPTPClockLockTimeout    = 6 * time.Second
+	receiverVolumeRequestTimeout = 3 * time.Second
 
 	airPlayDefaultVolumeDB = -20.0
 	airPlayQuietVolumeDB   = -27.0
@@ -197,11 +200,14 @@ func audioVolumeBody(volumeDB float64) []byte {
 
 var errPTPClockUnavailable = errors.New("receiver did not establish a PTP clock")
 
-// mediaClock maps local monotonic time onto the receiver's PTP timeline. The
+// mediaClock maps local monotonic time onto the session's PTP timeline. The
 // receiver's X-Apple-RequestReceivedTimestamp is in the same boot-relative
-// domain as its PTP Follow_Up timestamps, so no local PTP stack is required.
+// domain as its PTP Follow_Up timestamps, so no local PTP stack is required
+// when the receiver provides the clock. A receiver that accepts PTP without
+// advertising a ClockID instead follows this sender's grandmaster (sender).
 type mediaClock struct {
 	mu              sync.RWMutex
+	sender          *sharedPTPClock
 	anchorLocal     time.Time
 	anchorTimestamp uint64
 	timelineID      uint64
@@ -230,6 +236,26 @@ func (c *mediaClock) configureFromSetup(response map[string]interface{}, headers
 	dbg("[PTP] receiver clock: timeline=0x%016x anchor=%dms processing=%dms",
 		timelineID, receivedMillis, processingMillis)
 	return nil
+}
+
+// useSenderClock places the session on this sender's grandmaster timeline.
+// The receiver's own timestamps are then in a different domain and are no
+// longer used to re-anchor the mapping.
+func (c *mediaClock) useSenderClock(clock *sharedPTPClock) {
+	c.mu.Lock()
+	c.sender = clock
+	c.timelineID = clock.clockID
+	c.anchorLocal = clock.epoch
+	c.anchorTimestamp = compactTimestamp(time.Duration(clock.nanosecondsAt(clock.epoch)))
+	c.signalReadyLocked()
+	c.mu.Unlock()
+	dbg("[PTP] sender grandmaster clock: timeline=0x%016x", clock.clockID)
+}
+
+func (c *mediaClock) senderClock() *sharedPTPClock {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.sender
 }
 
 func (c *mediaClock) signalReadyLocked() {
@@ -289,6 +315,9 @@ func receiverClockTimestamp(headers map[string]string) (timestamp, receivedMilli
 }
 
 func (c *mediaClock) reanchor(headers map[string]string, receivedAt time.Time) error {
+	if c.senderClock() != nil {
+		return nil
+	}
 	anchorTimestamp, _, _, err := receiverClockTimestamp(headers)
 	if err != nil {
 		return err
@@ -316,6 +345,11 @@ func (c *mediaClock) reanchor(headers map[string]string, receivedAt time.Time) e
 // only peer metadata (not a receiver timestamp), so carry an existing estimate
 // forward or establish the initial mapping from local boot time.
 func (c *mediaClock) updateTimingPeerInfo(peer map[string]interface{}, receivedAt time.Time) error {
+	if clock := c.senderClock(); clock != nil {
+		// This sender is the session's grandmaster; its timeline does not change.
+		dbg("[PTP] ignoring event timing peer update while serving timeline 0x%016x", clock.clockID)
+		return nil
+	}
 	timelineID := plistUint64(peer["ClockID"])
 	if timelineID == 0 {
 		return fmt.Errorf("updateTimingPeerInfo omitted ClockID")
@@ -424,6 +458,7 @@ type MirrorSession struct {
 	frameClockNow      func() time.Time
 	timingProtocol     string
 	mediaClock         *mediaClock
+	releasePTPClock    func() // releases a sender grandmaster, if the session uses one
 
 	// Audio
 	audioStream           *AudioStream
@@ -655,9 +690,16 @@ func (c *AirPlayClient) setupMirrorSession(ctx context.Context, cfg StreamConfig
 	if c.ntpFallback {
 		timingOverride = timingProtocolNTP
 	}
+	c.failedSetupTeardownErr = nil
 	session, err := c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingOverride)
 	if !errors.Is(err, errPTPClockUnavailable) || c.ntpFallback || ctx.Err() != nil {
 		return session, err
+	}
+	if teardownErr := c.failedSetupTeardownErr; teardownErr != nil {
+		// The receiver still holds the PTP session it did not release. Opening a
+		// second session against that state has left receivers unreachable until
+		// restarted, so report the failure instead of retrying immediately.
+		return nil, fmt.Errorf("%w; not retrying with NTP because the receiver did not acknowledge TEARDOWN (%v)", err, teardownErr)
 	}
 	dbg("[SETUP] advertised PTP was unavailable during SETUP; retrying the session with NTP")
 	c.ntpFallback = true
@@ -751,6 +793,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	audioDataConn := audioPorts[2]
 	sessionCtx, cancelSession := context.WithCancel(ctx)
 	var receiverEventConn, dataConn net.Conn
+	var releaseSenderClock func()
 	setupSucceeded := false
 	controlConnectionUsable := true
 	acceptedSessionURI := ""
@@ -764,12 +807,16 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 			c.closeUnsafeMirrorControlConnection()
 		} else if acceptedSessionURI != "" {
 			if err := c.teardownFailedMirrorSetup(acceptedSessionURI, failedMirrorSetupTeardownTimeout); err != nil {
+				c.failedSetupTeardownErr = err
 				dbg("[TEARDOWN] failed setup cleanup for %s: %v", acceptedSessionURI, err)
 			} else {
 				dbg("[TEARDOWN] released failed setup for %s", acceptedSessionURI)
 			}
 		}
 		cancelSession()
+		if releaseSenderClock != nil {
+			releaseSenderClock()
+		}
 		if dataConn != nil {
 			dataConn.Close()
 		}
@@ -980,6 +1027,51 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		timingProbesStarted = true
 		go sendNTPTimingProbes(sessionCtx, timingConn, c.sessionPeerHost(), receiverTimingPort)
 	}
+	// startSenderPTPClock serves a receiver that accepted PTP but advertised no
+	// ClockID, as third-party AirPlay receivers do: like the AirPlay 2 audio
+	// path, this sender becomes the grandmaster, names both peers with SETPEERS
+	// and waits until the receiver has exchanged timing with that clock.
+	startSenderPTPClock := func() error {
+		pool := c.ptpPool
+		if pool == nil {
+			pool = &directAudioPTP
+		}
+		remote, ok := c.conn.RemoteAddr().(*net.TCPAddr)
+		if !ok {
+			return fmt.Errorf("%w: control connection has no TCP peer", errPTPClockUnavailable)
+		}
+		peer := remote.AddrPort().Addr().Unmap()
+		senderClock, release, err := pool.acquire(peer)
+		if err != nil {
+			if errors.Is(err, errAudioPTPUnavailable) {
+				log.Printf("warning: receiver needs this sender's PTP clock, but %v", err)
+				log.Printf("  allow doubletake to bind UDP ports 319 and 320 (see the README's PTP notes)")
+			}
+			return fmt.Errorf("%w: start sender clock: %v", errPTPClockUnavailable, err)
+		}
+		releaseSenderClock = release
+		peers, err := plist.Marshal([]string{peer.String(), setupRequest.timingPeerAddress}, plist.BinaryFormat)
+		if err != nil {
+			return fmt.Errorf("marshal SETPEERS: %w", err)
+		}
+		if _, _, err := setupRTSPRequest("SETPEERS", audioURI, "application/x-apple-binary-plist", peers, nil); err != nil {
+			var statusErr *HTTPStatusError
+			if errors.As(err, &statusErr) {
+				return fmt.Errorf("%w: receiver rejected SETPEERS (%v)", errPTPClockUnavailable, err)
+			}
+			return fmt.Errorf("SETPEERS: %w", err)
+		}
+		lockCtx, cancelLock := context.WithTimeout(sessionCtx, senderPTPClockLockTimeout)
+		defer cancelLock()
+		if err := senderClock.WaitPeerReady(lockCtx, peer); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: receiver did not follow the sender clock: %v", errPTPClockUnavailable, err)
+		}
+		clock.useSenderClock(senderClock)
+		return nil
+	}
 	configurePTPClock := func(response map[string]interface{}, headers map[string]string, receivedAt time.Time) error {
 		if timingProtocol != timingProtocolPTP {
 			return nil
@@ -998,7 +1090,11 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 					dbg("[PTP] asynchronous receiver clock: timeline=0x%016x", clock.identity())
 					return nil
 				}
-				return fmt.Errorf("configure PTP media clock: %w", err)
+				dbg("[PTP] %v; serving this sender's PTP clock to the receiver", err)
+				if senderErr := startSenderPTPClock(); senderErr != nil {
+					return fmt.Errorf("configure PTP media clock: %w", senderErr)
+				}
+				return nil
 			}
 			return fmt.Errorf("configure PTP media clock: %w", err)
 		}
@@ -1482,6 +1578,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		timestampBias:         latencies.video,
 		timingProtocol:        timingProtocol,
 		mediaClock:            clock,
+		releasePTPClock:       releaseSenderClock,
 	}
 
 	// Video and audio use the same negotiated media key holder, independently
@@ -2522,6 +2619,9 @@ func (s *MirrorSession) Close() error {
 		}
 		if s.timingConn != nil {
 			_ = s.timingConn.Close()
+		}
+		if s.releasePTPClock != nil {
+			s.releasePTPClock()
 		}
 		if s.dataConn != nil {
 			s.closeErr = s.dataConn.Close()

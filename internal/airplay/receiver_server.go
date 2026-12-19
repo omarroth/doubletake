@@ -77,6 +77,12 @@ type ReceiverConfig struct {
 	RealtimeAudio    bool
 	realtimePTPStart func(uint64) error
 	realtimePTPNow   func() time.Duration
+	// senderPTPPeers accepts SETPEERS in a PTP mirroring session, as receivers
+	// that follow the sender's grandmaster do. It receives the peer addresses.
+	senderPTPPeers func([]string) error
+	// teardownDelay postpones each TEARDOWN response, like a receiver whose
+	// RTSP handler is busy releasing a half-configured session.
+	teardownDelay time.Duration
 	// ForceNTP exercises CoreUtils media independently of PTP advertisement.
 	ForceNTP bool
 	// HidePasswordStatus keeps configured password/Digest authentication active
@@ -921,6 +927,19 @@ func (c *receiverConnection) dispatch(request receiverRequest) (receiverResponse
 		}
 		c.mediaPeersSet = true
 		return receiverOK(nil, ""), nil
+	case request.method == "SETPEERS" && s.cfg.senderPTPPeers != nil:
+		if c.hap == nil || c.timingProtocol != timingProtocolPTP ||
+			c.sessionState == receiverSessionInitial || c.sessionState == receiverSessionTornDown {
+			return c.invalidSessionState(request.method), nil
+		}
+		var addresses []string
+		if _, err := plist.Unmarshal(request.body, &addresses); err != nil || len(addresses) != 2 {
+			return receiverError(400, errors.New("invalid PTP peers")), nil
+		}
+		if err := s.cfg.senderPTPPeers(addresses); err != nil {
+			return receiverError(500, err), nil
+		}
+		return receiverOK(nil, ""), nil
 	case request.method == "GET_PARAMETER", request.method == "SET_PARAMETER":
 		s.stats.parameterRequests.Add(1)
 		if c.sessionState != receiverSessionReady {
@@ -947,6 +966,7 @@ func (c *receiverConnection) dispatch(request receiverRequest) (receiverResponse
 		return receiverResponse{status: 200, contentType: "application/x-apple-binary-plist", body: body, headers: s.profileClockHeaders()}, nil
 	case request.method == "TEARDOWN":
 		s.stats.teardownRequests.Add(1)
+		time.Sleep(s.cfg.teardownDelay)
 		if c.sessionState == receiverSessionInitial || c.sessionState == receiverSessionTornDown {
 			return c.invalidSessionState(request.method), nil
 		}
