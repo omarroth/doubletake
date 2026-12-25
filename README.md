@@ -186,7 +186,7 @@ Common options:
 | `-no-audio` | Disable audio |
 | `-no-video` | Stream audio only to a receiver with a supported audio endpoint |
 | `-target-latency-ms MS` | Override the audio/video playout budget |
-| `-mirror-timing auto\|ntp` | Select timing automatically (default) or start screen mirroring with NTP |
+| `-mirror-timing auto\|ntp\|ptp` | Mirroring defaults to NTP. Use `ptp` to prefer PTP on capable receivers with NTP fallback |
 | `-fairplay-version 0\|2\|3` | Select a mirroring FairPlay SAP version (default: auto) |
 | `-debug` | Enable diagnostic logging |
 

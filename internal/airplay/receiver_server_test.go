@@ -42,12 +42,11 @@ func TestReceiverServerEndToEndProfiles(t *testing.T) {
 			model := "UnrelatedModel-" + string(test.profile)
 			manufacturer := "Independent Vendor " + string(test.profile)
 			server, client, ctx := newReceiverServerTestPair(t, ReceiverConfig{
-				Profile:           test.profile,
-				Auth:              ReceiverAuthNone,
-				Name:              name,
-				Model:             model,
-				Manufacturer:      manufacturer,
-				AcceptNTPFallback: test.profile == ReceiverProfileLG,
+				Profile:      test.profile,
+				Auth:         ReceiverAuthNone,
+				Name:         name,
+				Model:        model,
+				Manufacturer: manufacturer,
 			})
 			if client.info.Name != name || client.info.Model != model || client.info.Manufacturer != manufacturer {
 				t.Fatalf("receiver identity = %q/%q/%q, want randomized %q/%q/%q",
@@ -69,7 +68,7 @@ func TestReceiverServerEndToEndProfiles(t *testing.T) {
 				}
 			}
 
-			session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true})
+			session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
 			if err != nil {
 				t.Fatalf("setup mirror: %v", err)
 			}
@@ -148,13 +147,12 @@ func TestReceiverServerFallsBackWhenPTPClockIdentityIsMissing(t *testing.T) {
 		Model:                "UnrelatedModel",
 		Manufacturer:         "Independent Vendor",
 		OmitPTPClockIdentity: true,
-		AcceptNTPFallback:    true,
 	})
 	if err := client.Pair(ctx, ""); err != nil {
 		t.Fatalf("pair: %v", err)
 	}
 
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true})
+	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
 	if err != nil {
 		t.Fatalf("setup mirror: %v", err)
 	}
@@ -1126,7 +1124,7 @@ func TestReceiverServerCombinedCodePairsAndAnswersDigest(t *testing.T) {
 	if !client.encrypted {
 		t.Fatal("code pairing did not establish encrypted HAP control")
 	}
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true})
+	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
 	if err != nil {
 		t.Fatalf("Digest-protected setup: %v", err)
 	}

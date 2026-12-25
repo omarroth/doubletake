@@ -22,7 +22,7 @@ _doubletake_complete_value()
     case $option in
         hwaccel) _doubletake_complete_words 'auto nvenc vaapi v4l2 openh264 none' ;;
         video-codec) _doubletake_complete_words 'auto h264 hevc' ;;
-        mirror-timing) _doubletake_complete_words 'auto ntp' ;;
+        mirror-timing) _doubletake_complete_words 'auto ntp ptp' ;;
         fairplay-version) _doubletake_complete_words '0 2 3' ;;
         audio-source) _doubletake_complete_words 'output monitor' ;;
         cred-backend) _doubletake_complete_words 'file keyring' ;;

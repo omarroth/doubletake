@@ -40,7 +40,6 @@ func testReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T, auth ReceiverAut
 		Auth:                 auth,
 		Code:                 code,
 		OmitPTPClockIdentity: true,
-		AcceptNTPFallback:    true,
 	}, func(server *ReceiverServer) {
 		if resetReconnect {
 			server.listener = &resetReplacementListener{Listener: server.listener}
@@ -58,7 +57,7 @@ func testReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T, auth ReceiverAut
 			t.Fatal(err)
 		}
 	}
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true})
+	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
 	if err != nil {
 		t.Fatalf("setup mirror: %v", err)
 	}
@@ -159,14 +158,14 @@ func TestMirrorReconnectCancelsStalledInfo(t *testing.T) {
 	}
 }
 
-func TestMirrorNTPOverrideStartsWithNTP(t *testing.T) {
+func TestMirrorDefaultsToNTPEvenWhenPTPAdvertised(t *testing.T) {
 	server, client, ctx := newReceiverServerTestPair(t, ReceiverConfig{
-		Profile: ReceiverProfileLG, OmitPTPClockIdentity: true, AcceptNTPFallback: true,
+		Profile: ReceiverProfileLG, OmitPTPClockIdentity: true,
 	})
 	if err := client.Pair(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorNTP: true})
+	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,7 +174,7 @@ func TestMirrorNTPOverrideStartsWithNTP(t *testing.T) {
 		t.Fatalf("clock = %q (%t), want NTP", session.timingProtocol, session.mediaClock != nil)
 	}
 	if stats := server.Stats(); stats.Connections != 1 || stats.TeardownRequests != 0 {
-		t.Fatalf("NTP override retried SETUP: %+v", stats)
+		t.Fatalf("default NTP retried SETUP: %+v", stats)
 	}
 }
 

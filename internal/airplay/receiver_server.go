@@ -91,9 +91,8 @@ type ReceiverConfig struct {
 	// instead of returning 455. Readiness still requires both media descriptors.
 	AcceptEarlyRecord bool
 	// OmitPTPClockIdentity accepts a PTP session without returning
-	// timingPeerInfo.ClockID. AcceptNTPFallback additionally accepts an NTP
-	// session on a fresh, authenticated connection after TEARDOWN. These options
-	// exercise sender recovery from receivers with incomplete PTP negotiation.
+	// timingPeerInfo.ClockID. Screen receivers accept direct NTP and NTP
+	// retries. AcceptNTPFallback also enables NTP on a PTP audio fixture.
 	OmitPTPClockIdentity bool
 	AcceptNTPFallback    bool
 	Name                 string
@@ -302,6 +301,10 @@ func NewReceiverServer(cfg ReceiverConfig) (*ReceiverServer, error) {
 			profile.timingProtocol = timingProtocolPTP
 			profile.ntpInitiator = 0
 		}
+	}
+	// A screen receiver advertising PTP can still be selected for NTP.
+	if !cfg.RealtimeAudio && profile.timingProtocol == timingProtocolPTP {
+		cfg.AcceptNTPFallback = true
 	}
 	if cfg.ForceNTP {
 		profile.features &^= uint64(1) << featurePTP

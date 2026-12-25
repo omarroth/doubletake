@@ -648,13 +648,15 @@ func (c *AirPlayClient) closeUnsafeMirrorControlConnection() {
 	}
 }
 
-// setupMirrorSession selects PTP from the receiver's advertised capabilities.
+// Apple's endpoint_getPreferredNetworkClockType gates screen PTP on
+// enableMirroringPTP independently of the receiver's SupportsPTP capability.
+// Use NTP for a standalone screen session unless PTP was requested.
 // If the receiver then rejects that session timing or never supplies a clock,
 // release the partial session and retry once with NTP. The fallback is based on
 // the live protocol exchange rather than a receiver model or software version.
 func (c *AirPlayClient) setupMirrorSession(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool) (*MirrorSession, error) {
 	timingOverride := ""
-	if cfg.MirrorNTP || c.ntpFallback {
+	if !cfg.MirrorPTP || c.ntpFallback {
 		timingOverride = timingProtocolNTP
 	}
 	session, err := c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingOverride)

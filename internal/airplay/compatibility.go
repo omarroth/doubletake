@@ -116,7 +116,7 @@ func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool) 
 	// meaningful here only after pair-verify actually encrypted the control
 	// channel. Receivers which advertise PTP but decline it during SETUP are
 	// handled from that protocol response rather than by model or version rules.
-	if encrypted && info.HasFeature(featurePTP) && supportsPTPSourceVersion(info.SourceVersion) {
+	if encrypted && info.supportsPTP() {
 		policy.timing = timingProtocolPTP
 	}
 
@@ -144,6 +144,10 @@ func screenAudioCodec(info *ReceiverInfo, allowAACELD bool) (AudioCodec, error) 
 		"receiver advertises unsupported supportedFormats.screenStream mask 0x%x (need ALAC 0x%x or AAC-ELD 0x%x)",
 		mask, screenAudioFormatALAC, screenAudioFormatAACELD44100Stereo,
 	)
+}
+
+func (info *ReceiverInfo) supportsPTP() bool {
+	return info != nil && info.HasFeature(featurePTP) && supportsPTPSourceVersion(info.SourceVersion)
 }
 
 func supportsPTPSourceVersion(sourceVersion string) bool {

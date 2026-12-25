@@ -1503,7 +1503,7 @@ func (c *AirPlayClient) readDecryptedBytes(n int) ([]byte, error) {
 
 // StreamConfig holds the configuration for a mirroring session.
 type StreamConfig struct {
-	MirrorNTP              bool // start a mirroring session with NTP instead of negotiating PTP
+	MirrorPTP              bool // enable PTP for screen mirroring when supported
 	FPS                    int
 	TargetWidth            int // zero with TargetHeight selects the receiver's highest usable canvas
 	TargetHeight           int

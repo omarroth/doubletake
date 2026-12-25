@@ -18,15 +18,16 @@ func TestReceiverHeadlessPlaybackProfiles(t *testing.T) {
 		t.Skip("requires x264 and GStreamer libav decoders")
 	}
 	for _, test := range []struct {
-		name               string
-		profile            ReceiverProfile
-		alac               bool
-		drop               int
-		ntp, hevc, rawOnly bool
-		auth               ReceiverAuthMode
-		reconnect          bool
+		name                             string
+		profile                          ReceiverProfile
+		alac                             bool
+		drop                             int
+		ntp, hevc, rawOnly, defaultClock bool
+		auth                             ReceiverAuthMode
+		reconnect                        bool
 	}{
 		{name: "modern", profile: ReceiverProfileModern},
+		{name: "modern-default-clock", profile: ReceiverProfileModern, defaultClock: true},
 		{name: "modern-alac", profile: ReceiverProfileModern, alac: true},
 		{name: "modern-saved-pin", profile: ReceiverProfileModern, alac: true, auth: ReceiverAuthPIN, reconnect: true},
 		{name: "modern-ntp-early-record", profile: ReceiverProfileModern, alac: true, ntp: true},
@@ -61,8 +62,7 @@ func TestReceiverHeadlessPlaybackProfiles(t *testing.T) {
 			server, client, parent := newReceiverServerTestPair(t, ReceiverConfig{
 				Profile: test.profile, DecodeMedia: true, AudioDropEvery: test.drop, DisplayWidth: 320, DisplayHeight: 180,
 				Name: "Independent playback endpoint", Model: "UnrelatedModel", Manufacturer: "Independent Vendor",
-				AcceptNTPFallback: test.profile == ReceiverProfileLG,
-				ForceNTP:          test.ntp, AcceptEarlyRecord: test.ntp,
+				ForceNTP: test.ntp, AcceptEarlyRecord: test.ntp,
 				Auth: test.auth, Code: code,
 			}, func(server *ReceiverServer) {
 				if test.rawOnly {
@@ -92,7 +92,7 @@ func TestReceiverHeadlessPlaybackProfiles(t *testing.T) {
 			}
 			// Leave CPU-decoder startup room in CI; this verifies negotiated
 			// presentation timestamps rather than benchmarking plugin cold start.
-			cfg := StreamConfig{TargetWidth: 320, TargetHeight: 180, VideoCodec: codec, PlayoutLatency: 500 * time.Millisecond}
+			cfg := StreamConfig{MirrorPTP: !test.defaultClock, TargetWidth: 320, TargetHeight: 180, VideoCodec: codec, PlayoutLatency: 500 * time.Millisecond}
 			if test.alac {
 				cfg.PreferredAudioCodec = AudioCodecALAC
 			}

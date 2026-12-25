@@ -45,7 +45,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		if err != nil {
 			return nil, err
 		}
-		if !info.HasFeature(featurePTP) || !supportsPTPSourceVersion(info.SourceVersion) {
+		if !info.supportsPTP() {
 			return nil, errors.New("buffered AirPlay 2 audio requires a receiver that supports PTP")
 		}
 	}
@@ -89,7 +89,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	var clock *sharedPTPClock
 	var releaseClock func()
 	var ptpBindErr error
-	if info.HasFeature(featurePTP) && supportsPTPSourceVersion(info.SourceVersion) {
+	if info.supportsPTP() {
 		pool := cfg.ptpPool
 		if pool == nil {
 			pool = &directAudioPTP

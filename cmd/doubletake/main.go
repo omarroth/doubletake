@@ -142,7 +142,7 @@ func main() {
 	flag.StringVar(&resolution, "s", "max", "Alias for -resolution")
 	bitrate := flag.Int("bitrate", 0, "Video bitrate in kbps (0 = automatic adaptive budget)")
 	targetLatencyMs := flag.Int("target-latency-ms", 0, "Joint audio/video playout latency in milliseconds (0 = connection profile; daemon mirrors use 250 ms and direct audio uses 2 s)")
-	mirrorTiming := flag.String("mirror-timing", "auto", "Screen mirroring clock: auto or ntp (start with NTP)")
+	mirrorTiming := flag.String("mirror-timing", "auto", "Screen mirroring clock: auto (NTP), ntp, or ptp (prefer PTP when supported)")
 	hwaccel := flag.String("hwaccel", "auto", "Encoder: auto, nvenc, vaapi, v4l2, openh264, none (x264/x265)")
 	videoCodec := flag.String("video-codec", "auto", "Screen codec: auto, h264, or hevc (auto selects the highest usable receiver mode)")
 	testMode := flag.Bool("test", false, "Use synthetic video instead of screen capture for debugging")
@@ -217,8 +217,8 @@ func main() {
 	if err := airplay.ValidateVideoCodec(*videoCodec); err != nil {
 		log.Fatalf("invalid -video-codec: %v", err)
 	}
-	if *mirrorTiming != "auto" && *mirrorTiming != "ntp" {
-		log.Fatal("invalid -mirror-timing: use auto or ntp")
+	if *mirrorTiming != "auto" && *mirrorTiming != "ntp" && *mirrorTiming != "ptp" {
+		log.Fatal("invalid -mirror-timing: use auto, ntp, or ptp")
 	}
 	if err := airplay.ValidateAudioSource(*audioSource); err != nil {
 		log.Fatalf("invalid -audio-source: %v", err)
@@ -270,7 +270,7 @@ func main() {
 			PortMax:        portMax,
 			HWAccel:        *hwaccel,
 			VideoCodec:     airplay.VideoCodec(*videoCodec),
-			MirrorNTP:      *mirrorTiming == "ntp",
+			MirrorPTP:      *mirrorTiming == "ptp",
 			FPVersion:      *fairPlayVersion,
 			Debug:          *debug,
 			TestMode:       *testMode,
@@ -635,7 +635,7 @@ func main() {
 		TargetHeight: targetVideo.height,
 		Bitrate:      *bitrate,
 		VideoCodec:   airplay.VideoCodec(*videoCodec),
-		MirrorNTP:    *mirrorTiming == "ntp",
+		MirrorPTP:    *mirrorTiming == "ptp",
 		NoAudio:      *noAudio,
 		PortMin:      portMin,
 		PortMax:      portMax,
