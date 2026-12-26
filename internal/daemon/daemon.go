@@ -128,6 +128,7 @@ type Config struct {
 	PortMax      int // inclusive local UDP port bound; zero with PortMin means ephemeral
 	HWAccel      string
 	VideoCodec   airplay.VideoCodec
+	Timing       string
 	Debug        bool
 	TestMode     bool
 	NoAudio      bool
@@ -152,6 +153,7 @@ func (d *Daemon) mirrorStreamConfig(mediaSource string) airplay.StreamConfig {
 		TargetHeight:        d.cfg.TargetHeight,
 		Bitrate:             d.cfg.Bitrate,
 		VideoCodec:          d.cfg.VideoCodec,
+		Timing:              d.cfg.Timing,
 		NoAudio:             d.cfg.NoAudio,
 		PlayoutLatency:      lead,
 		PreferredAudioCodec: d.audioCapture.PreferredCodec(),

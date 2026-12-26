@@ -651,12 +651,23 @@ func (c *AirPlayClient) closeUnsafeMirrorControlConnection() {
 // release the partial session and retry once with NTP. The fallback is based on
 // the live protocol exchange rather than a receiver model or software version.
 func (c *AirPlayClient) setupMirrorSession(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool) (*MirrorSession, error) {
+	if err := ValidateTimingProtocol(cfg.Timing); err != nil {
+		return nil, err
+	}
 	timingOverride := ""
-	if c.ntpFallback {
+	requestedTiming := strings.ToLower(strings.TrimSpace(cfg.Timing))
+	switch requestedTiming {
+	case "ntp":
 		timingOverride = timingProtocolNTP
+	case "ptp":
+		timingOverride = timingProtocolPTP
+	default:
+		if c.ntpFallback {
+			timingOverride = timingProtocolNTP
+		}
 	}
 	session, err := c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingOverride)
-	if !errors.Is(err, errPTPClockUnavailable) || c.ntpFallback || ctx.Err() != nil {
+	if !errors.Is(err, errPTPClockUnavailable) || c.ntpFallback || requestedTiming == "ptp" || ctx.Err() != nil {
 		return session, err
 	}
 	dbg("[SETUP] advertised PTP was unavailable during SETUP; retrying the session with NTP")
