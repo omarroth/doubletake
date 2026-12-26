@@ -128,7 +128,7 @@ func OpenAppleTVRemote(ctx context.Context, target RemoteTarget, store *Credenti
 			return nil, err
 		}
 	}
-	if !saved.HasPairingCredentials() || !saved.HasReceiverIdentity() || saved.UsesRawPairing() {
+	if !saved.HasPairingCredentials() || !saved.HasReceiverIdentity() || saved.UsesRawPairing() || saved.PairingProtocol == PairingProtocolPIN {
 		return nil, errors.New("no authenticated AirPlay pairing; run doubletake remote with the pair command")
 	}
 	if err := client.RestorePairingCredentials(saved); err != nil {

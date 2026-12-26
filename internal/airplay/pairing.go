@@ -86,6 +86,7 @@ const (
 	pairingProtocolUnknown pairingProtocol = iota
 	pairingProtocolHAP
 	pairingProtocolRaw
+	pairingProtocolPIN
 )
 
 // PairingProtocol reports the wire protocol which most recently completed on
@@ -97,6 +98,8 @@ func (c *AirPlayClient) PairingProtocol() PairingProtocol {
 		return PairingProtocolHAP
 	case pairingProtocolRaw:
 		return PairingProtocolRaw
+	case pairingProtocolPIN:
+		return PairingProtocolPIN
 	default:
 		return PairingProtocolUnknown
 	}
@@ -156,7 +159,7 @@ func (c *AirPlayClient) pairVerifyHeaders() map[string]string {
 }
 
 func (c *AirPlayClient) effectivePairType() int {
-	if c.pairingProtocol == pairingProtocolRaw {
+	if c.pairingProtocol == pairingProtocolRaw || c.pairingProtocol == pairingProtocolPIN {
 		return pairingTypeLegacy
 	}
 	if c.info.PrefersLegacyPairing() {
@@ -446,7 +449,14 @@ func (c *AirPlayClient) startPINDisplay(pairType int) error {
 
 // pairWithPIN performs PIN-based pairing.
 func (c *AirPlayClient) pairWithPIN(ctx context.Context, pin string) error {
-	return c.pairWithPINType(ctx, pin, c.pinPairingType())
+	err := c.pairWithPINType(ctx, pin, c.pinPairingType())
+	// Bit 27 also covers receivers that accept HAP type 3. Only try
+	// the original plist format when the very first HAP request was
+	// unsupported, before the PIN was used. Never retry a rejected proof.
+	if isUnsupportedHAPPairSetup(err) && c.info.SupportsLegacyPairing() && !c.info.supportsCoreUtilsPairing() {
+		return c.pairLegacyPIN(ctx, pin)
+	}
+	return err
 }
 
 func (c *AirPlayClient) pairWithPINType(ctx context.Context, pin string, pairType int) error {
@@ -847,7 +857,7 @@ func (c *AirPlayClient) PairVerify(ctx context.Context) error {
 	if !c.receiver.valid() && !c.transientSetup {
 		return fmt.Errorf("%w: no saved receiver identity to verify against; pair again", ErrReceiverNotAuthenticated)
 	}
-	if c.pairingProtocol == pairingProtocolRaw {
+	if c.pairingProtocol == pairingProtocolRaw || c.pairingProtocol == pairingProtocolPIN {
 		return c.rawPairVerify(ctx)
 	}
 	return c.hapPairVerify(ctx)
@@ -1296,7 +1306,9 @@ func (c *AirPlayClient) rawPairVerify(ctx context.Context) error {
 	c.PairKeys.SharedSecret = shared
 	c.PairKeys.MixFairPlayKey = true
 	c.pairType = pairingTypeLegacy
-	c.pairingProtocol = pairingProtocolRaw
+	if c.pairingProtocol != pairingProtocolPIN {
+		c.pairingProtocol = pairingProtocolRaw
+	}
 	return nil
 }
 

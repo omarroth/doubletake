@@ -38,6 +38,8 @@ const (
 	PairingProtocolUnknown PairingProtocol = ""
 	PairingProtocolHAP     PairingProtocol = "hap"
 	PairingProtocolRaw     PairingProtocol = "raw"
+	// PIN uses raw verification, but always requires a code to enroll again.
+	PairingProtocolPIN PairingProtocol = "legacy-pin"
 )
 
 // DefaultCredentialsPath returns ~/.config/doubletake/credentials.json.
@@ -74,7 +76,7 @@ func (c *SavedCredentials) HasReceiverIdentity() bool {
 		return false
 	}
 	// A HAP pairing names its receiver; a raw one has no identifier to name.
-	return c.ReceiverID != "" || c.PairingProtocol == PairingProtocolRaw
+	return c.ReceiverID != "" || c.PairingProtocol == PairingProtocolRaw || c.PairingProtocol == PairingProtocolPIN
 }
 
 // UsesRawPairing reports whether the saved pairing is a raw AirPlay pairing.
@@ -111,6 +113,8 @@ func (c *AirPlayClient) RestorePairingCredentials(saved *SavedCredentials) error
 		c.pairingProtocol = pairingProtocolHAP
 	case PairingProtocolRaw:
 		c.pairingProtocol = pairingProtocolRaw
+	case PairingProtocolPIN:
+		c.pairingProtocol = pairingProtocolPIN
 	default:
 		return fmt.Errorf("saved credentials contain unknown pairing protocol %q", protocol)
 	}
@@ -275,7 +279,7 @@ func (cs *CredentialStore) Save(deviceID string, pairingID string, pub ed25519.P
 // produce credentials that cannot authenticate the receiver they were made
 // with, which is the weakness this field exists to close.
 func (cs *CredentialStore) SavePairing(deviceID string, pairingID string, pub ed25519.PublicKey, priv ed25519.PrivateKey, protocol PairingProtocol, receiver *ReceiverIdentity) error {
-	if protocol != PairingProtocolHAP && protocol != PairingProtocolRaw {
+	if protocol != PairingProtocolHAP && protocol != PairingProtocolRaw && protocol != PairingProtocolPIN {
 		return fmt.Errorf("cannot save unknown pairing protocol %q", protocol)
 	}
 	if !receiver.valid() || (protocol == PairingProtocolHAP && receiver.ID == "") {
