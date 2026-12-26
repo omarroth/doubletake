@@ -661,10 +661,46 @@ func (c *AirPlayClient) setupMirrorSession(ctx context.Context, cfg StreamConfig
 	}
 	dbg("[SETUP] advertised PTP was unavailable during SETUP; retrying the session with NTP")
 	c.ntpFallback = true
-	if reconnectErr := c.reconnectMirrorControl(ctx); reconnectErr != nil {
+	if reconnectErr := c.reconnectForNTPFallback(ctx); reconnectErr != nil {
 		return nil, fmt.Errorf("PTP timing unavailable (%v); reconnect for NTP: %w", err, reconnectErr)
 	}
 	return c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingProtocolNTP)
+}
+
+// reconnectForNTPFallback replaces the control connection after a failed PTP
+// SETUP. Some receivers (AirTunes 377.40.x on LG and Samsung TVs) restart their
+// AirPlay service after rejecting PTP: the next connection stalls for ~25s and
+// is reset, then the control port refuses connections for several seconds.
+// Keep retrying until the service is back.
+// Variables so tests can shorten them.
+var (
+	ntpFallbackReconnectWindow = 60 * time.Second
+	ntpFallbackReconnectDelay  = 2 * time.Second
+)
+
+func (c *AirPlayClient) reconnectForNTPFallback(ctx context.Context) error {
+	deadline := time.Now().Add(ntpFallbackReconnectWindow)
+	for attempt := 1; ; attempt++ {
+		err := c.reconnectMirrorControl(ctx)
+		if err == nil {
+			if attempt > 1 {
+				dbg("[SETUP] NTP fallback reconnected on attempt %d", attempt)
+			}
+			return nil
+		}
+		if errors.Is(err, ErrReceiverNotAuthenticated) || time.Now().Add(ntpFallbackReconnectDelay).After(deadline) {
+			return err
+		}
+		dbg("[SETUP] NTP fallback reconnect attempt %d failed: %v; retrying in %s",
+			attempt, err, ntpFallbackReconnectDelay)
+		timer := time.NewTimer(ntpFallbackReconnectDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool, timingOverride string) (*MirrorSession, error) {

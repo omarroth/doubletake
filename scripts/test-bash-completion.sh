@@ -63,6 +63,8 @@ complete_line _doubletake 'doubletake --no-v' doubletake --no-v
 expect --no-video
 complete_line _doubletake 'doubletake -cred-backend k' doubletake -cred-backend k
 expect keyring
+complete_line _doubletake 'doubletake -timing n' doubletake -timing n
+expect ntp
 complete_line _doubletake 'doubletake -s ma' doubletake -s ma
 expect max
 complete_line _doubletake 'doubletake -debug=f' doubletake -debug = f

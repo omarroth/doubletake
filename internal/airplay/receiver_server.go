@@ -100,6 +100,13 @@ type ReceiverConfig struct {
 	Model                string
 	Manufacturer         string
 	DeviceID             string
+
+	// RefuseConnectionsAfterPTPRejection drops this many control connections
+	// right after accepting them, once a PTP SETUP has been answered without
+	// a clock identity. Some TVs (AirTunes 377.40.x) restart their AirPlay
+	// service at that point, so the sender's first reconnects fail.
+	RefuseConnectionsAfterPTPRejection int
+
 	// DisplayWidth and DisplayHeight override the selected validation profile's
 	// advertised pixel size. They must be supplied together.
 	DisplayWidth  int
@@ -241,6 +248,10 @@ type ReceiverServer struct {
 	controllers *receiverControllerStore
 	digest      *receiverDigestAuth
 	startedAt   time.Time
+
+	// refuseConnections counts control connections still to drop after a
+	// clockless PTP SETUP (RefuseConnectionsAfterPTPRejection).
+	refuseConnections atomic.Int64
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -561,6 +572,11 @@ func (s *ReceiverServer) Serve(ctx context.Context) error {
 			return fmt.Errorf("accept receiver control connection: %w", err)
 		}
 		s.stats.connections.Add(1)
+		if s.refuseConnections.Load() > 0 {
+			s.refuseConnections.Add(-1)
+			_ = conn.Close()
+			continue
+		}
 		s.controlMu.Lock()
 		s.controls[conn] = struct{}{}
 		s.controlMu.Unlock()
@@ -1121,6 +1137,10 @@ func (c *receiverConnection) handleSetup(request receiverRequest) receiverRespon
 		}
 	}
 	setupTimingProtocol, _ := setup["timingProtocol"].(string)
+	if setupTimingProtocol == timingProtocolPTP && !c.server.profile.providePTPClockIdentity &&
+		c.server.cfg.RefuseConnectionsAfterPTPRejection > 0 {
+		c.server.refuseConnections.Store(int64(c.server.cfg.RefuseConnectionsAfterPTPRejection))
+	}
 	if setupTimingProtocol == timingProtocolPTP && c.server.profile.providePTPClockIdentity {
 		response["timingPeerInfo"] = map[string]any{
 			"ClockID":                           int64(0x4454424c54414b45),
