@@ -917,23 +917,32 @@ func credentialOrPrompt(value string, client *airplay.AirPlayClient, expectPIN b
 		return value
 	}
 
-	reader := bufio.NewReader(os.Stdin)
 	displayErr := client.StartPINDisplay()
+	prompt, err := pairingCredentialPrompt(expectPIN, displayErr)
+	if err != nil {
+		log.Fatalf("start PIN display: %v", err)
+	}
 	if displayErr != nil {
 		log.Printf("warning: failed to trigger PIN display: %v", displayErr)
 	}
-	credential := readCredential(reader, pairingCredentialPrompt(expectPIN, displayErr))
+	credential := readCredential(bufio.NewReader(os.Stdin), prompt)
 	if credential == "" {
 		log.Fatal("pairing credential cannot be empty")
 	}
 	return credential
 }
 
-func pairingCredentialPrompt(expectPIN bool, displayErr error) string {
-	if expectPIN && displayErr == nil {
-		return "Enter the PIN shown on the receiver: "
+func pairingCredentialPrompt(expectPIN bool, displayErr error) (string, error) {
+	// A receiver can reject PIN display and still accept a configured password.
+	// Without a complete response we cannot reuse the connection for pairing.
+	var status *airplay.HTTPStatusError
+	if displayErr != nil && !errors.As(displayErr, &status) {
+		return "", displayErr
 	}
-	return "Enter the receiver's configured password or pairing PIN: "
+	if expectPIN && displayErr == nil {
+		return "Enter the PIN shown on the receiver: ", nil
+	}
+	return "Enter the receiver's configured password or pairing PIN: ", nil
 }
 
 func passwordRequiresPairing(info *airplay.ReceiverInfo) bool {

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -166,15 +167,27 @@ func TestPairingCredentialPrompt(t *testing.T) {
 		want       string
 	}{
 		{name: "advertised PIN displayed", expectPIN: true, want: "Enter the PIN shown on the receiver: "},
-		{name: "advertised PIN display failed", expectPIN: true, displayErr: errors.New("display failed"), want: "Enter the receiver's configured password or pairing PIN: "},
+		{name: "advertised PIN display failed", expectPIN: true, displayErr: fmt.Errorf("pair-pin-start: %w", &airplay.HTTPStatusError{StatusCode: 403}), want: "Enter the receiver's configured password or pairing PIN: "},
 		{name: "unknown mode accepted display request", want: "Enter the receiver's configured password or pairing PIN: "},
-		{name: "unknown mode rejected display request", displayErr: errors.New("not supported"), want: "Enter the receiver's configured password or pairing PIN: "},
+		{name: "unknown mode rejected display request", displayErr: &airplay.HTTPStatusError{StatusCode: 404}, want: "Enter the receiver's configured password or pairing PIN: "},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := pairingCredentialPrompt(test.expectPIN, test.displayErr); got != test.want {
-				t.Fatalf("prompt = %q, want %q", got, test.want)
+			if got, err := pairingCredentialPrompt(test.expectPIN, test.displayErr); err != nil || got != test.want {
+				t.Fatalf("prompt = %q, %v, want %q", got, err, test.want)
 			}
 		})
+	}
+}
+
+func TestNoPairingPromptAfterIncompletePINResponse(t *testing.T) {
+	for _, cause := range []error{io.EOF, io.ErrUnexpectedEOF, context.DeadlineExceeded} {
+		for _, expectPIN := range []bool{false, true} {
+			displayErr := fmt.Errorf("pair-pin-start: read response header: %w", cause)
+			prompt, err := pairingCredentialPrompt(expectPIN, displayErr)
+			if prompt != "" || !errors.Is(err, cause) {
+				t.Fatalf("expectPIN=%v: got %q, %v, want no prompt and %v", expectPIN, prompt, err, cause)
+			}
+		}
 	}
 }
 
