@@ -35,7 +35,7 @@ func selectDeviceDynamically(ctx context.Context) (*airplay.AirPlayDevice, error
 	go browseAirPlayContinuously(searchCtx, updates, browseErrors, airplay.BrowseAirPlayDevices)
 
 	selections := make(chan deviceSearchSelection, 1)
-	input := bufio.NewReader(os.Stdin)
+	input := promptInput
 	readDeviceSearchSelection(input, selections)
 
 	ticker := time.NewTicker(120 * time.Millisecond)
@@ -143,16 +143,22 @@ type deviceSearchSelection struct {
 	err   error
 }
 
+// Share one reader across prompts so a piped receiver choice cannot consume
+// a following line meant for a password or PIN.
+var promptInput = bufio.NewReader(os.Stdin)
+
+func readSelectionLine(input *bufio.Reader) (string, error) {
+	line, err := input.ReadString('\n')
+	if errors.Is(err, io.EOF) && strings.TrimSpace(line) != "" {
+		err = nil // A final selection without a trailing newline.
+	}
+	return strings.TrimRight(line, "\r\n"), err
+}
+
 func readDeviceSearchSelection(input *bufio.Reader, result chan<- deviceSearchSelection) {
 	go func() {
-		line, err := input.ReadString('\n')
-		if errors.Is(err, io.EOF) && line != "" {
-			err = nil
-		}
-		result <- deviceSearchSelection{
-			input: strings.TrimRight(line, "\r\n"),
-			err:   err,
-		}
+		line, err := readSelectionLine(input)
+		result <- deviceSearchSelection{input: line, err: err}
 	}()
 }
 

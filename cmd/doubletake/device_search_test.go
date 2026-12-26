@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -15,6 +17,38 @@ func TestDeviceSearchSelectionReadsOneSelection(t *testing.T) {
 	selection := <-result
 	if selection.err != nil || selection.input != "2" {
 		t.Fatalf("selection = %+v, want input 2", selection)
+	}
+}
+
+func TestReadDeviceSelection(t *testing.T) {
+	devices := []airplay.AirPlayDevice{{Name: "first"}, {Name: "second"}}
+	for _, tc := range []struct {
+		line     string
+		want     string
+		canceled bool
+	}{
+		{"", "", true},
+		{"  ", "", true},
+		{"\n", "first", false},
+		{"\r\n", "first", false},
+		{"2", "second", false},
+		{"2\n", "second", false},
+	} {
+		selected, err := readDeviceSelection(bufio.NewReader(strings.NewReader(tc.line)), devices)
+		if tc.canceled {
+			if !errors.Is(err, context.Canceled) || selected != nil {
+				t.Errorf("%q selected %+v with %v, want cancellation", tc.line, selected, err)
+			}
+		} else if err != nil || selected == nil || selected.Name != tc.want {
+			t.Errorf("%q selected %+v with %v, want %q", tc.line, selected, err, tc.want)
+		}
+	}
+	input := bufio.NewReader(strings.NewReader("2\nnext line\n"))
+	if _, err := readDeviceSelection(input, devices); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := input.ReadString('\n'); err != nil || line != "next line\n" {
+		t.Fatalf("next prompt read %q, %v", line, err)
 	}
 }
 

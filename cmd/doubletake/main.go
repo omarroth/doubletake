@@ -250,7 +250,7 @@ func main() {
 	}
 	readPairingCredential := func(prompt string) string {
 		requirePromptInput()
-		return readCredential(bufio.NewReader(os.Stdin), prompt)
+		return readCredential(promptInput, prompt)
 	}
 
 	airplay.SetTargetLatency(time.Duration(*targetLatencyMs) * time.Millisecond)
@@ -878,7 +878,7 @@ func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config a
 		if source == "-" {
 			return fmt.Errorf("set DOUBLETAKE_CODE before streaming media from stdin: %w", err)
 		}
-		config.Password = readCredential(bufio.NewReader(os.Stdin), "Enter the receiver's configured password: ")
+		config.Password = readCredential(promptInput, "Enter the receiver's configured password: ")
 		if config.Password == "" {
 			return errors.New("password cannot be empty")
 		}
@@ -925,7 +925,7 @@ func credentialOrPrompt(value string, client *airplay.AirPlayClient, expectPIN b
 	if displayErr != nil {
 		log.Printf("warning: failed to trigger PIN display: %v", displayErr)
 	}
-	credential := readCredential(bufio.NewReader(os.Stdin), prompt)
+	credential := readCredential(promptInput, prompt)
 	if credential == "" {
 		log.Fatal("pairing credential cannot be empty")
 	}
@@ -998,13 +998,18 @@ func promptForDeviceSelection(devices []airplay.AirPlayDevice) (*airplay.AirPlay
 	for i, d := range devices {
 		printDiscoveredDevice(os.Stdout, i, d)
 	}
-	return readDeviceSelection(devices)
+	return readDeviceSelection(promptInput, devices)
 }
 
-func readDeviceSelection(devices []airplay.AirPlayDevice) (*airplay.AirPlayDevice, error) {
+func readDeviceSelection(reader *bufio.Reader, devices []airplay.AirPlayDevice) (*airplay.AirPlayDevice, error) {
 	fmt.Print("\nselect receiver [1]: ")
-	var input string
-	fmt.Scanln(&input)
+	input, err := readSelectionLine(reader)
+	if errors.Is(err, io.EOF) {
+		return nil, context.Canceled
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read device selection: %w", err)
+	}
 	index, err := deviceSelectionIndex(input, len(devices))
 	if err != nil {
 		return nil, err
