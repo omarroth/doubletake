@@ -501,3 +501,26 @@ func testNTPFromTime(value time.Time) uint64 {
 	fraction := (uint64(value.Nanosecond()) << 32) / uint64(time.Second)
 	return seconds<<32 | fraction
 }
+
+func TestInitialAudioSyncHeadStart(t *testing.T) {
+	ntp := audioPlayback{mirroring: true, timingProtocol: timingProtocolNTP}
+	for _, tc := range []struct {
+		name            string
+		playback        audioPlayback
+		remaining, want time.Duration
+	}{
+		{"normal", ntp, 300 * time.Millisecond, audioSamplesDuration(960)},
+		{"tight", ntp, 40 * time.Millisecond, 10 * time.Millisecond},
+		{"minimum margin", ntp, minimumAudioSendLead + time.Millisecond, time.Millisecond},
+		{"no spare lead", ntp, minimumAudioSendLead, 0},
+		{"late", ntp, -time.Millisecond, 0},
+		{"PTP mirror", audioPlayback{mirroring: true, timingProtocol: timingProtocolPTP}, 300 * time.Millisecond, 0},
+		{"audio only", audioPlayback{timingProtocol: timingProtocolNTP}, 300 * time.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.playback.initialSyncDelay(480, tc.remaining); got != tc.want {
+				t.Fatalf("delay = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

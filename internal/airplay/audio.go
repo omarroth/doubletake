@@ -1433,6 +1433,27 @@ type audioPlayback struct {
 	initialRTP     uint32
 	initialSeq     uint16
 	singleSend     bool
+	mirroring      bool
+}
+
+// The first NTP mapping and the first media packet use separate UDP sockets.
+// If media arrives first a receiver may estimate its clock from video, then
+// move audio timestamps backwards when the real mapping arrives. Allow up to
+// two packet periods for the mapping, using only spare startup playout lead.
+func (p audioPlayback) initialSyncDelay(spf uint32, remaining time.Duration) time.Duration {
+	if !p.mirroring || p.timingProtocol != timingProtocolNTP || remaining <= minimumAudioSendLead {
+		return 0
+	}
+	delay := audioSamplesDuration(2 * uint64(spf))
+	// Preserve at least three quarters of the remaining lead and the
+	// minimum send margin even when capture has fallen behind.
+	if delay > remaining/4 {
+		delay = remaining / 4
+	}
+	if delay > remaining-minimumAudioSendLead {
+		delay = remaining - minimumAudioSendLead
+	}
+	return delay
 }
 
 // StreamAudio streams captured audio once the first video frame is sent.
@@ -1446,7 +1467,8 @@ func (s *MirrorSession) StreamAudio(ctx context.Context, capture *AudioCapture, 
 		ready = nil // The file's preroll samples are part of the content.
 	}
 	return stream.play(ctx, capture, audioPlayback{
-		ready: ready, now: now, clockAt: s.audioClockAt,
+		mirroring: true,
+		ready:     ready, now: now, clockAt: s.audioClockAt,
 		timingProtocol: s.timingProtocol, initialSeq: 1, initialRTP: uint32(stream.spf),
 	})
 }
@@ -1562,6 +1584,13 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	}
 	dbg("[AUDIO] sent initial source clock mapping pts=%v sourceRTP=%d rtp=%d",
 		firstFramePosition.PTS, firstFramePosition.SourceRTP, firstFrameRTP)
+
+	remaining := firstFramePosition.PTS.Sub(mediaNow()) + audioLatencyDuration(audioStream.currentLatencySamples())
+	if delay := playback.initialSyncDelay(spf, remaining); delay > 0 {
+		if err := waitForMediaPTS(ctx, time.Now().Add(delay)); err != nil {
+			return err
+		}
+	}
 
 	// Refresh TimeAnnounce once per second and immediately after a dynamic
 	// latency change so the receiver does not spend the rest of the interval
