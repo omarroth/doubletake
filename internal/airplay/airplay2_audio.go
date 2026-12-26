@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"time"
 
 	"howett.net/plist"
@@ -254,8 +255,19 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		}
 		lockCtx, cancelLock := context.WithTimeout(ctx, 6*time.Second)
 		defer cancelLock()
-		if err := clock.WaitPeerReady(lockCtx, peer.AddrPort().Addr().Unmap()); err != nil {
-			return nil, err
+		addr := peer.AddrPort().Addr().Unmap()
+		dbg("[AUDIO] PTP grandmaster %016x", clock.clockID)
+		if err := clock.WaitPeerReady(lockCtx, addr); err != nil {
+			if !errors.Is(err, context.DeadlineExceeded) || !allowsPassiveAudioPTP(session, cfg.Buffered) {
+				return nil, err
+			}
+			if probeErr := clock.checkPassiveAudioPeer(ctx, addr, func() error {
+				_, _, err := client.rtspRequest("OPTIONS", "*", "", nil, nil)
+				return err
+			}); probeErr != nil {
+				return nil, fmt.Errorf("%w: %w", err, probeErr)
+			}
+			log.Printf("[AUDIO] PTP peer %s sent no delay requests, continuing realtime audio with unconfirmed clock synchronization", addr)
 		}
 	}
 	if !stopSetup() {
@@ -276,6 +288,49 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,
 		},
 	}, nil
+}
+
+// A realtime receiver can follow the sender's grandmaster without supplying
+// its own clock or requesting delay measurements. Buffered playback needs
+// confirmed timing before the sender can schedule a playback anchor.
+func allowsPassiveAudioPTP(session map[string]any, buffered bool) bool {
+	peer, ok := session["timingPeerInfo"].(map[string]any)
+	if buffered || !ok || len(peer) == 0 {
+		return false
+	}
+	if async, present := session["asyncPTPClockConfig"]; present && async != false {
+		return false
+	}
+	_, hasClock := peer["ClockID"]
+	return !hasClock
+}
+
+// Only consider a silent, registered peer after the normal readiness wait.
+// OPTIONS checks that the authenticated control connection is still alive.
+// Recheck after the round trip so a late exchange cannot be mistaken for
+// a passive listener. This never marks the shared clock as synchronized.
+func (clock *sharedPTPClock) checkPassiveAudioPeer(ctx context.Context, peer netip.Addr, probe func() error) error {
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := clock.ctx.Err(); err != nil {
+			return err
+		}
+		clock.mu.RLock()
+		defer clock.mu.RUnlock()
+		if _, active := clock.exchanges[peer]; active || clock.peers[peer] == 0 {
+			return errors.New("PTP peer is not a registered passive listener")
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if err := probe(); err != nil {
+		return fmt.Errorf("PTP listener did not answer OPTIONS: %w", err)
+	}
+	return check()
 }
 
 func (client *AirPlayClient) setupRealtimeAudio(uri string, lead time.Duration, control, data net.PacketConn, streamKey []byte, sessionID uint32, ptp bool, ptpBindErr error) (*AudioStream, error) {
