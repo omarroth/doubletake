@@ -249,6 +249,7 @@ func OpenRAOP(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig) (*
 		return nil, ctx.Err()
 	}
 	owned = true
+	dbg("[RAOP] realtime media negotiated with NTP timing")
 	return &AudioOnlySession{
 		client: client, stream: stream, timing: timing, uri: uri, headers: headers,
 		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: canSetVolume,

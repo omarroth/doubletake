@@ -84,3 +84,49 @@ func TestPassiveAudioPTPLiveness(t *testing.T) {
 		})
 	}
 }
+
+func TestRealtimeAudioFallbackRequiresMissingStreamAfterBindFailure(t *testing.T) {
+	valid := map[string]any{"type": uint64(96)}
+	for _, tc := range []struct {
+		name              string
+		reply             map[string]any
+		fallback, success bool
+	}{
+		{"missing", map[string]any{}, true, false},
+		{"nil", nil, false, false},
+		{"error response", map[string]any{"error": uint64(2)}, false, false},
+		{"empty", map[string]any{"streams": []any{}}, true, false},
+		{"wrong type", map[string]any{"streams": "none"}, false, false},
+		{"invalid stream", map[string]any{"streams": []any{nil}}, false, false},
+		{"buffered", map[string]any{"streams": []any{map[string]any{"type": uint64(103)}}}, false, false},
+		{"multiple", map[string]any{"streams": []any{valid, valid}}, false, false},
+		{"realtime", map[string]any{"streams": []any{valid}}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, bindErr := range []error{nil, errAudioPTPUnavailable} {
+				_, err := realtimeAudioReply(tc.reply, bindErr)
+				if (err == nil) != tc.success || errors.Is(err, errAudioPTPUnavailable) != (tc.fallback && bindErr != nil) {
+					t.Fatalf("reply after %v: %v", bindErr, err)
+				}
+			}
+		})
+	}
+}
+
+func TestClassicAudioFallbackMatchesDirectTarget(t *testing.T) {
+	addr := netip.MustParseAddr("192.0.2.1")
+	service := RAOPAdvertisement{IP: "::ffff:192.0.2.1", Port: 5000, DeviceID: "02:AA:BB:CC:DD:EE"}
+	matches := func(r *RAOPAdvertisement) bool { return matchesClassicAudio(addr, "02aabbccddee", r) }
+	if !matches(&service) || matches(nil) {
+		t.Fatal("expected the matching advertised audio service only")
+	}
+	for _, bad := range []RAOPAdvertisement{
+		{IP: service.IP, Port: 0, DeviceID: service.DeviceID},
+		{IP: service.IP, Port: 5000, DeviceID: "02:AA:BB:CC:DD:FF"},
+		{IP: "192.0.2.2", Port: 5000, DeviceID: service.DeviceID},
+	} {
+		if matches(&bad) {
+			t.Fatalf("selected unrelated endpoint %+v", bad)
+		}
+	}
+}

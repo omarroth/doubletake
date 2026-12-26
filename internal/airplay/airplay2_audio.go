@@ -350,13 +350,9 @@ func (client *AirPlayClient) setupRealtimeAudio(uri string, lead time.Duration, 
 	if err != nil {
 		return nil, fmt.Errorf("AirPlay 2 audio stream SETUP: %w", err)
 	}
-	streams, _ := replies["streams"].([]any)
-	if len(streams) != 1 {
-		return nil, errors.New("AirPlay 2 audio SETUP omitted the realtime stream")
-	}
-	result, _ := streams[0].(map[string]any)
-	if plistInt(result["type"]) != 96 {
-		return nil, errors.New("AirPlay 2 audio SETUP returned an unexpected stream type")
+	result, err := realtimeAudioReply(replies, ptpBindErr)
+	if err != nil {
+		return nil, err
 	}
 	dataPort, controlPort := plistStreamPorts(result)
 	if dataPort <= 0 || dataPort > 65535 || controlPort <= 0 || controlPort > 65535 {
@@ -380,6 +376,25 @@ func (client *AirPlayClient) setupRealtimeAudio(uri string, lead time.Duration, 
 		stream.announceFlags = 6
 	}
 	return stream, nil
+}
+
+func realtimeAudioReply(reply map[string]any, ptpBindErr error) (map[string]any, error) {
+	streams, ok := reply["streams"].([]any)
+	// Some receivers acknowledge NTP SETUP with a success status and
+	// return no streams. Only treat this as transport rejection after a
+	// local PTP bind failure. Malformed replies must still fail closed.
+	empty := reply != nil && (len(reply) == 0 || (len(reply) == 1 && ok && len(streams) == 0))
+	if ptpBindErr != nil && empty {
+		return nil, fmt.Errorf("receiver accepted NTP SETUP but omitted the realtime stream after %w", ptpBindErr)
+	}
+	if len(streams) != 1 {
+		return nil, errors.New("AirPlay 2 audio SETUP expected one realtime stream")
+	}
+	result, _ := streams[0].(map[string]any)
+	if plistInt(result["type"]) != 96 {
+		return nil, errors.New("AirPlay 2 audio SETUP returned an unexpected stream type")
+	}
+	return result, nil
 }
 
 func (c *AirPlayClient) setupDirectAudio(uri string, request map[string]any, ptpBindErr error) (map[string]any, error) {
@@ -449,6 +464,40 @@ func (c *AirPlayClient) AudioOnlyEndpoint() (AirPlayDevice, bool) {
 	return device, device.SupportsAirPlay2Audio() && !device.SupportsScreen()
 }
 
+// A direct address resolved through /info doesn't carry an mDNS audio
+// advertisement. Look it up only if the authenticated NTP attempt failed.
+// Never infer a classic port or select a service by display name.
+func discoverClassicAudio(ctx context.Context, device AirPlayDevice) *RAOPAdvertisement {
+	addr, err := netip.ParseAddr(device.IP)
+	if err != nil || addr.IsLoopback() || device.DeviceID == "" {
+		return nil
+	}
+	browse, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var found *RAOPAdvertisement
+	err = BrowseAirPlayDevices(browse, func(candidate AirPlayDevice) {
+		if matchesClassicAudio(addr, device.DeviceID, candidate.RAOP) {
+			found = candidate.RAOP
+			cancel()
+		}
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		dbg("[AUDIO] classic audio discovery: %v", err)
+	}
+	return found
+}
+
+func matchesClassicAudio(addr netip.Addr, deviceID string, service *RAOPAdvertisement) bool {
+	if service == nil || service.Port < 1 || service.Port > 65535 {
+		return false
+	}
+	if id := discoveryDeviceID(deviceID); id == "" || id != discoveryDeviceID(service.DeviceID) {
+		return false
+	}
+	peer, err := netip.ParseAddr(service.IP)
+	return err == nil && peer.Unmap() == addr.Unmap()
+}
+
 func OpenAudioOnly(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig, store *CredentialStore, expectedID string) (*AudioOnlySession, error) {
 	if cfg.Buffered {
 		if !device.SupportsAirPlay2Audio() {
@@ -458,7 +507,13 @@ func OpenAudioOnly(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfi
 	}
 	if device.SupportsAirPlay2Audio() {
 		session, err := OpenAirPlay2Audio(ctx, device, cfg, store, expectedID)
-		if !errors.Is(err, errAudioPTPUnavailable) || device.RAOP == nil {
+		if !errors.Is(err, errAudioPTPUnavailable) || ctx.Err() != nil {
+			return session, err
+		}
+		if device.RAOP == nil && store != nil {
+			device.RAOP = discoverClassicAudio(ctx, device)
+		}
+		if device.RAOP == nil {
 			return session, err
 		}
 		// The receiver rejected NTP SETUP after a local PTP bind failure.
