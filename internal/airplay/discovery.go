@@ -56,7 +56,10 @@ func (d AirPlayDevice) UsesClassicRAOP() bool {
 		return false
 	}
 	if d.RAOPOnly {
-		return true
+		// The RAOP record may arrive before the AirPlay record. If this
+		// endpoint advertises mirroring, let /info confirm its capabilities
+		// instead of committing the session to classic audio.
+		return parseFeatures(d.RAOP.TXT["ft"])&FeatureScreen == 0
 	}
 	if d.Features != 0 || len(d.FeaturesEx) != 0 {
 		return !d.SupportsScreen()

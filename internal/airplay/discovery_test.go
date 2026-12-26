@@ -463,6 +463,38 @@ func TestDiscoveryKeepsAirPlayAndRAOPServiceCapabilitiesSeparate(t *testing.T) {
 	}
 }
 
+func TestRAOPDiscoveredBeforeScreen(t *testing.T) {
+	entry := zeroconf.NewServiceEntry("12345678ABCD@Display", "_raop._tcp", "local.")
+	entry.AddrIPv4, entry.Port = []net.IP{net.ParseIP("192.0.2.1")}, 5000
+	for _, tc := range []struct {
+		ft        string
+		audioOnly bool
+	}{
+		{"0x527FFEE6,0x0", false},
+		{"0x80", false},
+		{"0x400,0x0", true},
+		{"0x100", true},
+		{"invalid", true},
+		{"", true},
+	} {
+		entry.Text = []string{"ft=" + tc.ft}
+		dev := parseRAOPServiceEntry(entry, nil)
+		if dev.UsesAudioOnly() != tc.audioOnly || dev.UsesClassicRAOP() != tc.audioOnly {
+			t.Errorf("ft=%q: audio-only = %v, want %v", tc.ft, dev.UsesAudioOnly(), tc.audioOnly)
+		}
+		if !dev.RAOPOnly || dev.Features != 0 || dev.AudioOnlyPort() != 5000 || dev.SupportsAirPlay2Audio() {
+			t.Errorf("ft=%q changed service identity or audio capabilities: %+v", tc.ft, dev)
+		}
+	}
+	entry.Text = []string{"ft=0x80"}
+	first := *parseRAOPServiceEntry(entry, nil)
+	later := AirPlayDevice{Name: first.Name, IP: first.IP, DeviceID: first.DeviceID, Port: 7000, Features: FeatureAudio}
+	devices, _ := UpdateDiscoveredDevices([]AirPlayDevice{first}, later)
+	if len(devices) != 1 || devices[0].Port != 7000 || devices[0].RAOPOnly || !devices[0].UsesAudioOnly() || devices[0].AudioOnlyPort() != 5000 {
+		t.Fatalf("later AirPlay record should take precedence and preserve the separate audio port: %+v", devices)
+	}
+}
+
 func TestDiscoveryCombinesTwoServiceIDsForOneSpeaker(t *testing.T) {
 	screenEntry := zeroconf.NewServiceEntry("Kitchen", "_airplay._tcp", "local.")
 	screenEntry.HostName, screenEntry.Port = "kitchen.local.", 7000
