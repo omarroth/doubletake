@@ -141,7 +141,7 @@ func main() {
 	flag.StringVar(&resolution, "resolution", "max", "Target video canvas: max or WIDTHxHEIGHT[@REFRESH] (highest usable receiver mode by default)")
 	flag.StringVar(&resolution, "s", "max", "Alias for -resolution")
 	bitrate := flag.Int("bitrate", 0, "Video bitrate in kbps (0 = automatic adaptive budget)")
-	targetLatencyMs := flag.Int("target-latency-ms", 0, "Joint audio/video playout latency in milliseconds (0 = connection profile; daemon mirrors use 250 ms and direct audio uses 2 s)")
+	targetLatencyMs := flag.Int("target-latency-ms", 0, "Joint audio/video playout latency in milliseconds (0 = automatic, 300 ms for video files, 250 ms for daemon mirrors, 2 s for direct audio)")
 	mirrorTiming := flag.String("mirror-timing", "auto", "Screen mirroring clock: auto (NTP), ntp, or ptp (prefer PTP when supported)")
 	hwaccel := flag.String("hwaccel", "auto", "Encoder: auto, nvenc, vaapi, v4l2, openh264, none (x264/x265)")
 	videoCodec := flag.String("video-codec", "auto", "Screen codec: auto, h264, or hevc (auto selects the highest usable receiver mode)")
@@ -640,8 +640,8 @@ func main() {
 		PortMin:      portMin,
 		PortMax:      portMax,
 	}
-	if *videoSource != "" && !*noAudio {
-		streamCfg.PlayoutLatency = airplay.SharedPlayoutLatency()
+	if *videoSource != "" {
+		streamCfg.PlayoutLatency = airplay.MediaPlayoutLatency()
 	}
 	// Complete the potentially interactive Wayland portal request before SETUP,
 	// but delay encoder startup until control SETUP returns session-time display

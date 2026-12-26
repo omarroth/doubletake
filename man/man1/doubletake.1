@@ -117,6 +117,7 @@ Applies to direct and daemon mirroring sessions.
 .B \-target-latency-ms \fIMS\fR
 Override both audio and video playout latency in milliseconds. Zero selects the
 automatic AirPlay policy with separate screen and audio defaults (default: 0).
+Video from a file, URL or stdin defaults to 300 ms of playout lead.
 In daemon mode, the first live stream defaults to 250 ms for mirroring or
 2 seconds for direct audio. New live streams use the active group's lead.
 A nonzero value sets a common lead at startup, subject to receiver support.

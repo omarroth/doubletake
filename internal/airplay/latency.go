@@ -226,7 +226,17 @@ func dynamicAudioLatencyTiers(initialSamples uint32) ([]uint32, bool) {
 	return nil, false
 }
 
-// SharedPlayoutLatency provides a common budget for all daemon destinations.
+// MediaPlayoutLatency follows APSScreenMediaPresentationLatencyMs for the
+// TCP screen transport. A media source owns its timeline, independent of
+// the live desktop group. Use the same lead for video and its audio track.
+func MediaPlayoutLatency() time.Duration {
+	if explicit := time.Duration(targetLatencyNS.Load()); explicit > 0 {
+		return explicit
+	}
+	return 300 * time.Millisecond
+}
+
+// SharedPlayoutLatency provides a common budget for live daemon destinations.
 // A quarter second absorbs the existing bounded capture/fan-out stall window;
 // the explicit joint latency option remains authoritative.
 func SharedPlayoutLatency() time.Duration {

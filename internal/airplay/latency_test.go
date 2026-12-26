@@ -186,3 +186,20 @@ func TestDynamicAudioLatencyProfilesMatchReferenceVariants(t *testing.T) {
 		t.Fatalf("200ms profile = %v, %t, want unsupported", tiers, ok)
 	}
 }
+
+func TestMediaPlayoutLatency(t *testing.T) {
+	defer SetTargetLatency(time.Duration(targetLatencyNS.Load()))
+	for _, tc := range []struct{ override, media, live time.Duration }{
+		{0, 300 * time.Millisecond, 250 * time.Millisecond},
+		{90 * time.Millisecond, 90 * time.Millisecond, 90 * time.Millisecond},
+		{time.Second, time.Second, time.Second},
+	} {
+		SetTargetLatency(tc.override)
+		if got := MediaPlayoutLatency(); got != tc.media {
+			t.Errorf("media with override %v = %v, want %v", tc.override, got, tc.media)
+		}
+		if got := SharedPlayoutLatency(); got != tc.live {
+			t.Errorf("live with override %v = %v, want %v", tc.override, got, tc.live)
+		}
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"doubletake/internal/airplay"
 )
@@ -200,5 +201,15 @@ func TestValidatePortRange(t *testing.T) {
 				t.Fatalf("validatePortRange(%d, %d) error = %v, want substring %q", test.portMin, test.portMax, err, test.wantErrSub)
 			}
 		})
+	}
+}
+
+func TestMediaPlaybackIndependentOfLiveGroupLead(t *testing.T) {
+	d := &Daemon{playoutLatency: 2 * time.Second}
+	if got := d.mirrorStreamConfig("clip.mkv").PlayoutLatency; got != 300*time.Millisecond {
+		t.Errorf("media lead = %v", got)
+	}
+	if got := d.mirrorStreamConfig("").PlayoutLatency; got != 2*time.Second {
+		t.Errorf("desktop lead = %v", got)
 	}
 }

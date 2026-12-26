@@ -142,7 +142,9 @@ type Config struct {
 
 func (d *Daemon) mirrorStreamConfig(mediaSource string) airplay.StreamConfig {
 	lead := d.playoutLatency
-	if mediaSource == "" {
+	if mediaSource != "" {
+		lead = airplay.MediaPlayoutLatency()
+	} else {
 		d.mu.Lock()
 		if active := d.livePlayoutLeadLocked(); active > 0 {
 			lead = active

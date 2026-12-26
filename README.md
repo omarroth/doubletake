@@ -219,6 +219,7 @@ doubletake ctl play ./clip.mp4 192.168.1.77
 ```
 
 Custom sources play the clip's video and audio and stop at end of input.
+Files, URLs and stdin use 300 ms of playout lead by default.
 They require a GStreamer-enabled sender. Use `-no-audio` to play video only.
 GStreamer must have decoders for the input tracks. Direct HTTP(S) media URLs
 are fetched by doubletake. For stdin,
@@ -286,7 +287,7 @@ On Windows, run `doubletake.exe tray` to open the taskbar widget. Click its
 notification-area icon to connect by discovery or address, enter a PIN or
 password when requested, or disconnect a receiver. The widget starts the daemon
 when needed and stops it on quit if it started it.
-Mirroring sessions default to 250 ms of playout lead.
+Live desktop mirroring through the daemon defaults to 250 ms of playout lead.
 
 HomePods and other compatible AirPlay speakers can stream audio without screen
 capture. Choose one from interactive discovery, or use
