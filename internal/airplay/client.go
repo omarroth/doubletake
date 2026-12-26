@@ -375,6 +375,13 @@ type AirPlayClient struct {
 	// A transient HAP identity is scoped to its original control connection.
 	pairedTransient bool
 	ntpFallback     bool // live PTP negotiation failed on this client
+	// failedSetupTeardownErr records that the receiver did not acknowledge
+	// TEARDOWN of a failed mirror setup. Its session state is then unknown,
+	// and a new session on a fresh connection is not attempted.
+	failedSetupTeardownErr error
+	// ptpPool supplies the sender grandmaster for receivers that accept PTP
+	// without advertising a clock of their own. Nil selects the process pool.
+	ptpPool *ptpClockPool
 
 	// Encryption state after pair-verify
 	encrypted     bool

@@ -53,6 +53,16 @@ type ptpPeerExchange struct {
 	count uint32
 }
 
+type ptpForeignKey struct {
+	peer        netip.Addr
+	messageType byte
+}
+
+type ptpForeignClock struct {
+	identity  uint64
+	priority1 int
+}
+
 type sharedPTPClock struct {
 	clockID uint64
 	groupID string
@@ -66,10 +76,13 @@ type sharedPTPClock struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	txMu        sync.Mutex
-	mu          sync.RWMutex
-	peers       map[netip.Addr]int
-	exchanges   map[netip.Addr]ptpPeerExchange
+	txMu      sync.Mutex
+	mu        sync.RWMutex
+	peers     map[netip.Addr]int
+	exchanges map[netip.Addr]ptpPeerExchange
+	// foreign records the clock a peer last announced or synchronized from,
+	// for diagnostics: a peer that is a grandmaster itself does not follow us.
+	foreign     map[ptpForeignKey]ptpForeignClock
 	syncSeq     uint16
 	announceSeq uint16
 	signalSeq   uint16
@@ -137,6 +150,11 @@ func (pool *ptpClockPool) acquire(peer netip.Addr) (*sharedPTPClock, func(), err
 			if clock.peers[peer] == 0 {
 				delete(clock.peers, peer)
 				delete(clock.exchanges, peer)
+				for key := range clock.foreign {
+					if key.peer == peer {
+						delete(clock.foreign, key)
+					}
+				}
 			}
 			clock.mu.Unlock()
 			pool.users--
@@ -155,6 +173,7 @@ func newSharedPTPClock(clockID uint64, event, general *net.UDPConn, peerEventPor
 		event: event, general: general, ctx: ctx, cancel: cancel,
 		peerEventPort: peerEventPort, peerGeneralPort: peerGeneralPort,
 		peers: make(map[netip.Addr]int), exchanges: make(map[netip.Addr]ptpPeerExchange),
+		foreign: make(map[ptpForeignKey]ptpForeignClock),
 	}
 	clock.wg.Add(4)
 	go clock.periodic()
@@ -422,6 +441,8 @@ func (clock *sharedPTPClock) receive(conn *net.UDPConn) {
 			}
 		case ptpMessageSignaling:
 			clock.grantUnicast(packet, source)
+		case ptpMessageAnnounce, ptpMessageSync, ptpMessageFollowUp:
+			clock.observeForeignClock(peer, messageType, packet)
 		}
 	}
 }
@@ -439,6 +460,33 @@ func validatedPTPPacket(packet []byte) ([]byte, bool) {
 		return nil, false
 	}
 	return packet[:declared], true
+}
+
+// observeForeignClock logs, once per change, a peer that distributes time
+// itself. An Announce names its grandmaster and priority; Sync and Follow_Up
+// carry the sending port's clock identity.
+func (clock *sharedPTPClock) observeForeignClock(peer netip.Addr, messageType byte, packet []byte) {
+	observed := ptpForeignClock{identity: binary.BigEndian.Uint64(packet[20:28]), priority1: -1}
+	if messageType == ptpMessageAnnounce && len(packet) >= ptpHeaderSize+27 {
+		body := packet[ptpHeaderSize:]
+		observed.priority1 = int(body[13])
+		observed.identity = binary.BigEndian.Uint64(body[19:27])
+	}
+	clock.mu.Lock()
+	key := ptpForeignKey{peer: peer, messageType: messageType}
+	previous, seen := clock.foreign[key]
+	clock.foreign[key] = observed
+	clock.mu.Unlock()
+	if seen && previous == observed {
+		return
+	}
+	name := map[byte]string{ptpMessageAnnounce: "Announce", ptpMessageSync: "Sync", ptpMessageFollowUp: "Follow_Up"}[messageType]
+	if observed.priority1 >= 0 {
+		dbg("[PTP] peer %s sent %s for grandmaster 0x%016x (priority1=%d; ours 0x%016x priority1=128)",
+			peer, name, observed.identity, observed.priority1, clock.clockID)
+	} else {
+		dbg("[PTP] peer %s sent %s from clock 0x%016x (ours 0x%016x)", peer, name, observed.identity, clock.clockID)
+	}
 }
 
 func (clock *sharedPTPClock) trackExchange(peer netip.Addr) {

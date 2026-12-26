@@ -250,6 +250,9 @@ If the receiver rejects that setup, doubletake can try its advertised classic
 RAOP endpoint. On Linux systems that restrict access to these ports, enable
 PTP with
 `sudo setcap cap_net_bind_service=+ep "$(realpath ./bin/doubletake)"`.
+Screen mirroring needs the same ports for TVs whose built-in AirPlay follows
+the sender's PTP clock instead of advertising its own; without them, it falls
+back to NTP.
 
 Classic RAOP supports clear or RSA-wrapped audio and Digest passwords.
 Audio-only playback follows the captured output's volume and mute when the
@@ -266,7 +269,8 @@ systemctl --user enable --now doubletake.service
 
 - **Firewall:** use `-port-range 60000-60010` and allow inbound UDP to that range
   from your receivers. Reserve three ports per simultaneous receiver. Allow UDP
-  ports 319 and 320 from speakers using direct AirPlay 2 PTP audio. No router
+  ports 319 and 320 from speakers using direct AirPlay 2 PTP audio and from TVs
+  that follow the sender's PTP clock. No router
   port forwarding is needed.
 - **Capture or encoder errors:** check the [compatibility notes](docs/compatibility.md).
   `-hwaccel none` selects software encoding for comparison.
