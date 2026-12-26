@@ -1277,8 +1277,10 @@ func (as *AudioStream) sendSyncPacket(timingProtocol string, networkTime, timeli
 // sendSyncPacketAt maps the latency-adjusted playback position to the network
 // time of a captured source boundary.
 func (as *AudioStream) sendSyncPacketAt(timingProtocol string, networkTime, timelineID uint64, rtpNow uint32, isFirst bool) error {
-	latencySamples := as.currentLatencySamples()
+	return as.sendSyncWithLatency(timingProtocol, networkTime, timelineID, rtpNow, as.currentLatencySamples(), isFirst)
+}
 
+func (as *AudioStream) sendSyncWithLatency(timingProtocol string, networkTime, timelineID uint64, rtpNow, latencySamples uint32, isFirst bool) error {
 	packetSize := 0
 	switch timingProtocol {
 	case timingProtocolNTP:
@@ -1438,17 +1440,16 @@ type audioPlayback struct {
 
 // The first NTP mapping and the first media packet use separate UDP sockets.
 // If media arrives first a receiver may estimate its clock from video, then
-// move audio timestamps backwards when the real mapping arrives. Allow up to
-// two packet periods for the mapping, using only spare startup playout lead.
-func (p audioPlayback) initialSyncDelay(spf uint32, remaining time.Duration) time.Duration {
+// move audio timestamps backwards when the real mapping arrives. Spend at
+// most a third of the available lead on socket skew. Bound the wait even on
+// high-latency receivers so we don't build a large burst of queued audio.
+func (p audioPlayback) initialSyncDelay(remaining time.Duration) time.Duration {
 	if !p.mirroring || p.timingProtocol != timingProtocolNTP || remaining <= minimumAudioSendLead {
 		return 0
 	}
-	delay := audioSamplesDuration(2 * uint64(spf))
-	// Preserve at least three quarters of the remaining lead and the
-	// minimum send margin even when capture has fallen behind.
-	if delay > remaining/4 {
-		delay = remaining / 4
+	delay := remaining / 3
+	if delay > 80*time.Millisecond {
+		delay = 80 * time.Millisecond
 	}
 	if delay > remaining-minimumAudioSendLead {
 		delay = remaining - minimumAudioSendLead
@@ -1579,15 +1580,28 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	if timestampedAudio {
 		clockNow, timelineID = playback.clockAt(firstFramePosition.PTS)
 	}
-	if err := audioStream.sendSyncPacketAt(playback.timingProtocol, clockNow, timelineID, firstFrameRTP, true); err != nil {
+	initialLatency := audioStream.currentLatencySamples()
+	if err := audioStream.sendSyncWithLatency(playback.timingProtocol, clockNow, timelineID, firstFrameRTP, initialLatency, true); err != nil {
 		return fmt.Errorf("audio initial clock mapping: %w", err)
 	}
 	dbg("[AUDIO] sent initial source clock mapping pts=%v sourceRTP=%d rtp=%d",
 		firstFramePosition.PTS, firstFramePosition.SourceRTP, firstFrameRTP)
 
-	remaining := firstFramePosition.PTS.Sub(mediaNow()) + audioLatencyDuration(audioStream.currentLatencySamples())
-	if delay := playback.initialSyncDelay(spf, remaining); delay > 0 {
-		if err := waitForMediaPTS(ctx, time.Now().Add(delay)); err != nil {
+	remaining := firstFramePosition.PTS.Sub(mediaNow()) + audioLatencyDuration(initialLatency)
+	if delay := playback.initialSyncDelay(remaining); delay > 0 {
+		// A single lost or reordered UDP announcement would leave the receiver
+		// estimating timestamps until the next periodic update. Refresh the same
+		// mapping halfway through the existing preroll, without a second reset.
+		// Both announcements describe the first sample, even if they arrive
+		// out of order. Use one deadline so the refresh adds no extra wait.
+		start := time.Now()
+		if err := waitForMediaPTS(ctx, start.Add(delay/2)); err != nil {
+			return err
+		}
+		if err := audioStream.sendSyncWithLatency(playback.timingProtocol, clockNow, timelineID, firstFrameRTP, initialLatency, false); err != nil {
+			dbg("[AUDIO] startup clock refresh: %v", err)
+		}
+		if err := waitForMediaPTS(ctx, start.Add(delay)); err != nil {
 			return err
 		}
 	}

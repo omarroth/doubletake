@@ -509,8 +509,8 @@ func TestInitialAudioSyncHeadStart(t *testing.T) {
 		playback        audioPlayback
 		remaining, want time.Duration
 	}{
-		{"normal", ntp, 300 * time.Millisecond, audioSamplesDuration(960)},
-		{"tight", ntp, 40 * time.Millisecond, 10 * time.Millisecond},
+		{"normal", ntp, 300 * time.Millisecond, 80 * time.Millisecond},
+		{"tight", ntp, 30 * time.Millisecond, 10 * time.Millisecond},
 		{"minimum margin", ntp, minimumAudioSendLead + time.Millisecond, time.Millisecond},
 		{"no spare lead", ntp, minimumAudioSendLead, 0},
 		{"late", ntp, -time.Millisecond, 0},
@@ -518,7 +518,7 @@ func TestInitialAudioSyncHeadStart(t *testing.T) {
 		{"audio only", audioPlayback{timingProtocol: timingProtocolNTP}, 300 * time.Millisecond, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.playback.initialSyncDelay(480, tc.remaining); got != tc.want {
+			if got := tc.playback.initialSyncDelay(tc.remaining); got != tc.want {
 				t.Fatalf("delay = %v, want %v", got, tc.want)
 			}
 		})

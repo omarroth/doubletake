@@ -831,11 +831,20 @@ func TestStreamAudioAnchorsClockOnlyAfterFirstCapturedFrame(t *testing.T) {
 	if n != 20 || buf[0] != 0x90 || buf[1] != audioSyncPayloadTypeNTP {
 		t.Fatalf("initial TimeAnnounce = len %d header %02x, want len 20 header 90d4", n, buf[:min(n, 2)])
 	}
+	initial := bytes.Clone(buf[:n])
 	if err := dataPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := dataPeer.ReadFrom(buf); err != nil {
 		t.Fatalf("read first RTP audio packet: %v", err)
+	}
+	n, _, err = ctrlPeer.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read startup refresh: %v", err)
+	}
+	initial[0] = 0x80 // Ordinary refresh, never ask the receiver to reset twice.
+	if !bytes.Equal(buf[:n], initial) {
+		t.Fatalf("startup mapping changed: %x, want %x", buf[:n], initial)
 	}
 
 	cancel()
