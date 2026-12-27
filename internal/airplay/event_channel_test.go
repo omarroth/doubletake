@@ -311,3 +311,42 @@ func TestSharedDisplayFPS(t *testing.T) {
 		t.Fatalf("remaining fps %d", c.fps)
 	}
 }
+
+func TestMirrorDowngrade(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		events := &mirrorEvents{}
+		session := &MirrorSession{streamDone: make(chan struct{})}
+		if !early {
+			if err := events.activate(session); err != nil {
+				t.Fatal(err)
+			}
+		}
+		body, err := plist.Marshal(map[string]any{"type": "handleSessionDowngrade", "reasonCode": 3}, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := handleMirrorEvent(eventRequest{method: "POST", path: "/command", body: body}, nil, nil, time.Time{}, events); err != nil {
+			t.Fatal(err)
+		}
+		failure := session.streamFailure()
+		if early {
+			failure = events.activate(session)
+		}
+		if reason, ok := failure.(*SessionDowngradeError); !ok || reason.ReasonCode != 3 {
+			t.Fatalf("downgrade failure = %v", failure)
+		}
+	}
+	if _, err := sessionDowngrade(map[string]any{"reasonCode": "bad"}); err == nil {
+		t.Fatal("accepted invalid downgrade")
+	}
+}
+
+func TestDirectAudioDowngrade(t *testing.T) {
+	downgrade := make(chan error, 1)
+	downgrade <- &SessionDowngradeError{ReasonCode: 4}
+	session := &AudioOnlySession{downgrade: downgrade}
+	err := session.runAudioStream(context.Background(), func() {}, nil, func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() })
+	if reason, ok := err.(*SessionDowngradeError); !ok || reason.ReasonCode != 4 {
+		t.Fatalf("downgrade failure = %v", err)
+	}
+}

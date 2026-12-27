@@ -287,15 +287,46 @@ func handleEventRequest(request eventRequest, clock *mediaClock, keyFrames chan<
 // Keep event snapshots independent of the RTSP client's setup and pairing state.
 // The event reader can run concurrently with /info and the capture worker.
 type mirrorEvents struct {
+	session *MirrorSession
+	failure error
 	mu      sync.Mutex
 	info    *ReceiverInfo
 	pending map[string]any
+}
+
+// SessionDowngradeError reports loss of the media session. A receiver can
+// keep a separate remote control session alive after it stops rendering.
+type SessionDowngradeError struct{ ReasonCode int }
+
+func (e *SessionDowngradeError) Error() string {
+	return fmt.Sprintf("receiver downgraded the AirPlay media session (reason %d)", e.ReasonCode)
+}
+
+func sessionDowngrade(command map[string]any) (*SessionDowngradeError, error) {
+	reason, ok := plistNumericValue(command["reasonCode"])
+	if !ok || reason < 0 || reason > 0x7fffffff || float64(int(reason)) != reason {
+		return nil, errors.New("invalid session downgrade reasonCode")
+	}
+	return &SessionDowngradeError{ReasonCode: int(reason)}, nil
+}
+
+func (e *mirrorEvents) activate(session *MirrorSession) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.failure != nil {
+		return e.failure
+	}
+	e.session = session
+	return nil
 }
 
 func (e *mirrorEvents) prepare(base *ReceiverInfo) (*ReceiverInfo, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.failure != nil {
+		return nil, e.failure
+	}
 	info, err := mergedReceiverInfo(base, e.pending, "")
 	if err == nil {
 		e.info = info
@@ -360,6 +391,23 @@ func handleMirrorEvent(request eventRequest, clock *mediaClock, keyFrames chan<-
 	}
 	commandType, _ := command["type"].(string)
 	switch commandType {
+	case "handleSessionDowngrade":
+		if events == nil {
+			return nil
+		}
+		failure, err := sessionDowngrade(command)
+		if err != nil {
+			return err
+		}
+		events.mu.Lock()
+		defer events.mu.Unlock()
+		if events.failure == nil {
+			events.failure = failure
+			if events.session != nil {
+				events.session.failStream(failure)
+			}
+		}
+		return nil
 	case "updateDisplayInfo", "updateInfo":
 		if events == nil {
 			return nil

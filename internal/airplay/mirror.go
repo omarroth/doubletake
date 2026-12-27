@@ -1557,6 +1557,9 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		dbg("[SETUP] receiver did not provide audio ports, skipping audio")
 	}
 
+	if err := events.activate(session); err != nil {
+		return nil, err
+	}
 	if mediaDataControlEnabled && mediaDataControlPort > 0 && session.audioStream != nil {
 		channel, channelErr := c.dialMediaDataControl(mediaDataControlPort, mediaDataControlSeed)
 		if channelErr != nil {

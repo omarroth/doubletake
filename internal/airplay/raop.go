@@ -37,6 +37,7 @@ type AudioOnlySession struct {
 	stream           *AudioStream
 	buffered         *bufferedAudioStream
 	bufferedControls <-chan PlaybackControl
+	downgrade        <-chan error
 	timing           net.PacketConn
 	event            net.Conn
 	airPlay2         bool
@@ -410,6 +411,11 @@ func (s *AudioOnlySession) runAudioStream(ctx context.Context, stopMedia func(),
 	defer ticker.Stop()
 	for {
 		select {
+		case err := <-s.downgrade:
+			cancel()
+			stopMedia()
+			<-mediaDone
+			return err
 		case err := <-mediaDone:
 			return err
 		case <-ctx.Done():
