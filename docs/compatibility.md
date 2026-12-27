@@ -50,8 +50,10 @@ on shutdown; use `-hwaccel none` to compare software encoding on affected system
 Automatic HEVC/high-resolution selection requires receiver support and a
 successful local NVENC 4K timing probe. Forced `-video-codec hevc` also permits
 x265. Explicit resolutions are fitted within receiver and codec limits.
-Main10 encoding does not turn an SDR screen capture into HDR; existing encoder
-SEI metadata is preserved.
+Desktop capture stays SDR. During HEVC media playback, if the receiver's
+active HDR10 or HLG mode lists HEVC Main 10, GStreamer can preserve compatible
+10-bit input through x265 or NVENC. An 8-bit input path remains available.
+Doubletake preserves encoder SEI metadata and does not switch display modes.
 
 ## Wayland capture
 

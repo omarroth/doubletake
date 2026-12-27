@@ -109,3 +109,55 @@ func TestLinkedTestCaptureChangesBitrateAndRequestsKeyFrame(t *testing.T) {
 	}
 	t.Fatal("encoder did not produce an IDR after force-key-unit request")
 }
+
+func TestMain10MediaNegotiation(t *testing.T) {
+	if !hasGstElement("x265enc") || !supportsTimestampedVideoOutput(VideoCodecHEVC) {
+		t.Skip("needs x265 and RTP timestamps")
+	}
+	enc, err := selectGstHEVCEncoder(CaptureConfig{}, hasGstElement, false, "none", 800, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := DisplayHDRInfo{HDRMode: "HDR10", CodecStrings: []string{"hvc1.2.4.L120.B0"}}
+	session := &MirrorSession{events: &mirrorEvents{info: &ReceiverInfo{Displays: []DisplayInfo{{HDRSupportedModes: []DisplayHDRInfo{hdr}}}}}}
+	if got := session.mediaEncoder(enc); got.rawFormat != "I420" {
+		t.Fatal("inactive HDR mode changed the pipeline")
+	}
+	session.events.info.Displays[0].HDRInfo = hdr
+	enc = session.mediaEncoder(enc)
+	for _, tc := range []struct {
+		caps  string
+		depth byte
+	}{
+		{"I420,colorimetry=bt709", 0},
+		{"I420_10LE,colorimetry=bt2100-pq", 2},
+	} {
+		t.Run(tc.caps, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			args := buildGstVideoPipeline(gstStage{"videotestsrc", "num-buffers=3"}, []gstStage{{"video/x-raw,width=160,height=90,framerate=5/1,format=" + tc.caps}}, nil, enc, 160, 90, true)
+			pipeline, err := launchGStreamerPipeline(ctx, args, enc, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pipeline.stdout.Close()
+			reader := newRTPVideoAccessUnitReader(pipeline.stdout, VideoCodecHEVC)
+			unit, err := reader.ReadVideoAccessUnit()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, nal := range splitAnnexBAccessUnit(unit.AnnexB) {
+				raw := stripStartCode(nal)
+				if hevcNALType(raw) != 33 {
+					continue
+				}
+				info, ok := parseHEVCSPS(raw)
+				if !ok || info.bitDepthLumaMinus8 != tc.depth || info.bitDepthChromaMinus8 != tc.depth {
+					t.Fatalf("unexpected HEVC SPS %+v", info)
+				}
+				return
+			}
+			t.Fatal("missing HEVC SPS")
+		})
+	}
+}

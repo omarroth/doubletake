@@ -78,14 +78,51 @@ func mediaSourceURI(source string) string {
 // StartMediaCapture starts decoding after the receiver has negotiated its
 // canvas and audio codec. A video-only session does not create an audio graph.
 func (s *MirrorSession) StartMediaCapture(p *CapturePreparation, width, height int, codec VideoCodec) (*ScreenCapture, error) {
-	if s.noAudio || !s.HasAudio() {
-		return p.StartWithCodec(width, height, codec)
-	}
 	return p.startWithContextAndCodec(nil, width, height, codec, s)
+}
+
+// Use the active display mode only. A list of alternate modes doesn't
+// establish that the receiver has switched its output to HDR.
+func (e *mirrorEvents) acceptsMain10() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.info == nil || len(e.info.Displays) == 0 {
+		return false
+	}
+	hdr := e.info.Displays[0].HDRInfo
+	switch strings.ToUpper(hdr.HDRMode) {
+	case "HDR10", "HLG":
+	default:
+		return false
+	}
+	for _, codec := range hdr.CodecStrings {
+		if strings.HasPrefix(strings.ToLower(codec), "hvc1.2.") {
+			return true
+		}
+	}
+	return false
+}
+
+// Let GStreamer preserve compatible decoded 10-bit pictures and their
+// colorimetry. Keep an 8-bit alternative for ordinary sources and encoders.
+func (s *MirrorSession) mediaEncoder(encoder encoderResult) encoderResult {
+	if s != nil && encoder.codec == VideoCodecHEVC && s.events.acceptsMain10() {
+		switch encoder.name {
+		case "x265enc":
+			encoder.rawFormat = "(string){I420,I420_10LE}"
+		case "nvh265enc":
+			encoder.rawFormat = "(string){NV12,P010_10LE}"
+		}
+	}
+	return encoder
 }
 
 func startPreparedMediaCapture(ctx context.Context, cfg CaptureConfig, encoder encoderResult, session *MirrorSession) (*ScreenCapture, error) {
 	ctx, cancel := context.WithCancel(ctx)
+	encoder = session.mediaEncoder(encoder)
 	source := gstStage{"fdsrc", "fd=0"}
 	fps := cfg.FPS
 	if fps <= 0 {
@@ -106,7 +143,7 @@ func startPreparedMediaCapture(ctx context.Context, cfg CaptureConfig, encoder e
 	var pipeline *runningGStreamerPipeline
 	var err error
 	var timeline *mediaPlaybackTimeline
-	if session == nil {
+	if session == nil || session.noAudio || !session.HasAudio() {
 		pipeline, err = launchGStreamerPipeline(ctx, args, encoder, nil)
 	} else {
 		timeline = &mediaPlaybackTimeline{ctx: ctx}
