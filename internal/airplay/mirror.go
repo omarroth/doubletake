@@ -678,27 +678,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	sessionUUID := generateUUID()
 	clientDeviceID := uuidToMAC(c.sessionID)
 	senderName := pairingClientName()
-	policy, err := compatibilityForReceiver(c.info, c.encrypted, !cfg.NoAudio)
-	if err != nil {
-		return nil, fmt.Errorf("negotiate screen audio: %w", err)
-	}
-	if cfg.PreferredAudioCodec == AudioCodecALAC && (c.info == nil || uint64(c.info.effectiveSupportedFormats().ScreenStream)&screenAudioFormatALAC != 0) {
-		// A shared lossless stream avoids redundant codec work and format-specific
-		// priming differences when peers offer both codecs. Never override an
-		// ELD-only offer or infer support from receiver identity.
-		policy.audioCodec = AudioCodecALAC
-	}
-	if !cfg.NoAudio {
-		codec := "ALAC"
-		if policy.audioCodec == AudioCodecAACELD {
-			codec = "AAC-ELD"
-		}
-		var formats FormatMask
-		if c.info != nil {
-			formats = c.info.effectiveSupportedFormats().ScreenStream
-		}
-		dbg("[SETUP] screen audio codec=%s (advertised formats=0x%x, AAC-ELD encoder=%t)", codec, uint64(formats), aacELDEncoderAvailable)
-	}
+	policy := sessionCompatibility(c.info, c.encrypted)
 	sourceVersion := airPlaySourceVersion
 	var clock *mediaClock
 	if timingProtocol == timingProtocolPTP {
@@ -819,7 +799,6 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	sessionFirstSetup := true
 
 	audioStreamConnectionID := int64(time.Now().UnixNano() & 0x7FFFFFFFFFFFFFFF)
-	selectedAudioCodec := policy.audioCodec
 	// Use streamConnectionID as the RTSP URI path. Control, audio, RECORD, and
 	// SET_PARAMETER share the audio URI; video uses a separate URI with its own
 	// streamConnectionID.
@@ -1176,6 +1155,22 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	}
 	// Create the audio stream after the control-first probe, or make it the first
 	// accepted request after a legacy-order rejection.
+	audioInfo, err := events.streamInfo(c.info)
+	if err != nil {
+		return nil, err
+	}
+	policy, err = policy.withScreenAudio(audioInfo, !cfg.NoAudio, cfg.PreferredAudioCodec)
+	if err != nil {
+		return nil, fmt.Errorf("negotiate screen audio: %w", err)
+	}
+	selectedAudioCodec := policy.audioCodec
+	if !cfg.NoAudio {
+		codec := "ALAC"
+		if selectedAudioCodec == AudioCodecAACELD {
+			codec = "AAC-ELD"
+		}
+		dbg("[SETUP] screen audio codec=%s (AAC-ELD encoder=%t)", codec, aacELDEncoderAvailable)
+	}
 	audioCT, audioSPF, audioFmt, latMin, latMax, _ := selectedAudioCodec.Info()
 	audioLatencyTiers, profileSupportsDynamicLatency := dynamicAudioLatencyTiers(audioLatencySamples)
 	adaptiveAudioLatency := !cfg.NoAudio && cfg.PlayoutLatency <= 0 && !targetLatencyIsExplicit() && profileSupportsDynamicLatency

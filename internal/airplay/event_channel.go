@@ -358,7 +358,8 @@ func (e *mirrorEvents) update(fields map[string]any) error {
 		}
 		for k, v := range fields {
 			switch k {
-			case "displays", "features", "featuresEx", "receiverHDRCapability":
+			case "displays", "features", "featuresEx", "receiverHDRCapability",
+				"supportedFormats", "supportedAudioFormatsExtended", "sourceVersion":
 				e.pending[k] = v
 			}
 		}
@@ -369,6 +370,17 @@ func (e *mirrorEvents) update(fields map[string]any) error {
 		e.info = info
 	}
 	return nil
+}
+
+// Receiver snapshots are replaced on update, so a stream can retain the
+// capabilities it negotiated even if later events change the endpoint.
+func (e *mirrorEvents) streamInfo(fallback *ReceiverInfo) (*ReceiverInfo, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.prepared {
+		return e.info, e.failure
+	}
+	return fallback, e.failure
 }
 
 func (e *mirrorEvents) maxFPS() int {

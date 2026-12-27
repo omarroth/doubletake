@@ -59,27 +59,14 @@ const (
 	screenAudioFormatAACELD44100Stereo  uint64 = 0x01000000
 )
 
-func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool) (receiverCompatibility, error) {
-	audioCodec, err := screenAudioCodec(info, aacELDEncoderAvailable || !audioEnabled)
-	if err != nil && audioEnabled {
-		return receiverCompatibility{}, err
-	}
-	if err != nil {
-		// A video-only session still creates AirPlay's screen-audio descriptor so
-		// legacy receivers reach the same ready state, but no audio packets follow.
-		// Keep the historical descriptor value as an inert placeholder rather than
-		// rejecting a usable video path for an audio mask it will never consume.
-		audioCodec = AudioCodecALAC
-	}
+func sessionCompatibility(info *ReceiverInfo, encrypted bool) receiverCompatibility {
 	// Apple's apsession_createKeyHolder selects media security from the
 	// SupportsCoreUtilsPairingAndEncryption capability. Legacy HKP type 3 can
 	// encrypt its control connection while still requiring FairPlay/AES media.
 	coreUtilsMedia := encrypted && info.supportsCoreUtilsPairing()
 	policy := receiverCompatibility{
-		mediaSecurity:    mediaSecurityLegacyAES,
-		audioConnections: audioLayoutControlPort,
-		audioCodec:       audioCodec,
-		fairPlayRoots:    fairPlaySessionRoot,
+		mediaSecurity: mediaSecurityLegacyAES,
+		fairPlayRoots: fairPlaySessionRoot,
 	}
 	// A legacy AES video stream over HAP must receive its keys before RECORD
 	// starts the decoder. Other sessions retain their early audio preparation.
@@ -91,6 +78,28 @@ func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool) 
 		policy.fairPlayRoots = fairPlayDescriptorOnly
 	}
 
+	return policy
+}
+
+// Keep the negotiated session keys and RECORD order fixed while resolving
+// stream capabilities from the latest receiver information.
+func (policy receiverCompatibility) withScreenAudio(info *ReceiverInfo, audioEnabled bool, preferred AudioCodec) (receiverCompatibility, error) {
+	audioCodec, err := screenAudioCodec(info, aacELDEncoderAvailable || !audioEnabled)
+	if err != nil && audioEnabled {
+		return receiverCompatibility{}, err
+	}
+	if err != nil {
+		// A video-only session still creates AirPlay's screen-audio descriptor so
+		// legacy receivers reach the same ready state, but no audio packets follow.
+		// Keep the historical descriptor value as an inert placeholder rather than
+		// rejecting a usable video path for an audio mask it will never consume.
+		audioCodec = AudioCodecALAC
+	}
+	if preferred == AudioCodecALAC && info.SupportsAudioFormat("screenStream", screenAudioFormatALAC) {
+		audioCodec = AudioCodecALAC
+	}
+	policy.audioCodec = audioCodec
+	policy.audioConnections = audioLayoutControlPort
 	if info == nil {
 		return policy, nil
 	}
@@ -117,8 +126,8 @@ func screenAudioCodec(info *ReceiverInfo, allowAACELD bool) (AudioCodec, error) 
 	if info == nil {
 		return AudioCodecALAC, nil
 	}
-	mask := uint64(info.effectiveSupportedFormats().ScreenStream)
-	if mask == 0 {
+	mask, extended := info.streamFormatMask("screenStream", info.effectiveSupportedFormats().ScreenStream)
+	if mask == 0 && !extended {
 		return AudioCodecALAC, nil
 	}
 	if mask&screenAudioFormatAACELD44100Stereo != 0 && allowAACELD {

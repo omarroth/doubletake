@@ -107,7 +107,8 @@ func (i *ReceiverInfo) SupportsAudioFormat(stream string, mask uint64) bool {
 	default:
 		return false
 	}
-	return uint64(advertised)&mask == mask
+	formatsMask, _ := i.streamFormatMask(stream, advertised)
+	return formatsMask&mask == mask
 }
 
 func (info *ReceiverInfo) streamFormatMask(stream string, legacy FormatMask) (uint64, bool) {

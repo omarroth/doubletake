@@ -14,6 +14,10 @@ func receiverWithFeatures(bits ...uint) ReceiverInfo {
 	return ReceiverInfo{Features: features}
 }
 
+func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool) (receiverCompatibility, error) {
+	return sessionCompatibility(info, encrypted).withScreenAudio(info, audioEnabled, 0)
+}
+
 func mustCompatibility(t *testing.T, info *ReceiverInfo, encrypted bool) receiverCompatibility {
 	t.Helper()
 	policy, err := compatibilityForReceiver(info, encrypted, true)
@@ -440,5 +444,59 @@ func TestRealtimeAudioCodec(t *testing.T) {
 	info.SupportedAudioFormatsExtended["audioStream"] = []uint64{22}
 	if _, err := realtimeAudioCodec(&info, true); err == nil {
 		t.Fatal("accepted unsupported AAC-LC only")
+	}
+}
+
+func TestScreenAudioExtendedFormats(t *testing.T) {
+	info := &ReceiverInfo{
+		SupportedFormats:              StreamFormats{ScreenStream: FormatMask(screenAudioFormatALAC)},
+		SupportedAudioFormatsExtended: map[string][]uint64{"audioStream": {24}},
+	}
+	if got, err := screenAudioCodec(info, true); err != nil || got != AudioCodecALAC {
+		t.Fatalf("unrelated extended stream changed screen audio to %v, %v", got, err)
+	}
+	info.SupportedAudioFormatsExtended["screenStream"] = []uint64{24, 71}
+	if info.SupportsAudioFormat("screenStream", screenAudioFormatALAC) || !info.SupportsAudioFormat("screenStream", screenAudioFormatAACELD44100Stereo) {
+		t.Fatal("extended screen offer did not replace legacy mask")
+	}
+	policy, err := sessionCompatibility(info, false).withScreenAudio(info, false, AudioCodecALAC)
+	if err != nil || policy.audioCodec != AudioCodecAACELD {
+		t.Fatalf("ALAC preference overrode ELD-only offer: %v, %v", policy.audioCodec, err)
+	}
+	for _, indices := range [][]uint64{{}, {71}} {
+		info.SupportedAudioFormatsExtended["screenStream"] = indices
+		if _, err := screenAudioCodec(info, true); err == nil {
+			t.Fatalf("accepted unsupported extended offer %v", indices)
+		}
+	}
+}
+
+func TestScreenAudioUsesSetupEvents(t *testing.T) {
+	base := &ReceiverInfo{SupportedFormats: StreamFormats{ScreenStream: 0x800000}}
+	events := &mirrorEvents{}
+	update := receiverWithFeatures(featureAudioStreamConnectionSetup, featureAudioMediaDataControl, featureRFC2198Redundancy)
+	if err := events.update(map[string]any{
+		"features": update.Features, "sourceVersion": "450.1.0",
+		"supportedAudioFormatsExtended": map[string][]uint64{"screenStream": {18}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := events.prepare(base); err != nil {
+		t.Fatal(err)
+	}
+	info, err := events.streamInfo(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := sessionCompatibility(base, true).withScreenAudio(info, true, 0)
+	if err != nil || policy.audioCodec != AudioCodecALAC || policy.audioConnections != audioLayoutStreamConnections || !policy.audioMediaDataControl || !policy.audioRFC2198 {
+		t.Fatalf("updated audio policy = %+v, %v", policy, err)
+	}
+	if err := events.update(map[string]any{"supportedAudioFormatsExtended": map[string][]uint64{"screenStream": {71}}}); err != nil {
+		t.Fatal(err)
+	}
+	latest, err := events.streamInfo(base)
+	if err != nil || latest.SupportsAudioFormat("screenStream", screenAudioFormatALAC) || !info.SupportsAudioFormat("screenStream", screenAudioFormatALAC) {
+		t.Fatalf("late update failed to preserve independent stream snapshots: %v", err)
 	}
 }

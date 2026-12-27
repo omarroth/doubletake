@@ -1428,6 +1428,13 @@ func TestMirrorKeyFrameRequestWhileWaitingForCapture(t *testing.T) {
 
 func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase) {
 	skipRecord, noAudio := test.skipRecord, test.noAudio
+	// Control-first sessions replace an unusable provisional offer. Exercise
+	// ELD when built in, including with a sender preference for shared ALAC.
+	wantCodec := AudioCodecALAC
+	if test.controlFirst && !noAudio && aacELDEncoderAvailable {
+		wantCodec = AudioCodecAACELD
+	}
+	wantCT, wantSPF, wantFormat, _, _, _ := wantCodec.Info()
 	eventListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen event channel: %v", err)
@@ -1568,6 +1575,7 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 						"eventPort":  int64(eventListener.Addr().(*net.TCPAddr).Port),
 						"skipRecord": skipRecord,
 						"info": map[string]interface{}{
+							"supportedFormats": map[string]any{"screenStream": wantFormat},
 							"displays": []interface{}{map[string]interface{}{
 								"widthPixels":  int64(1920),
 								"heightPixels": int64(1080),
@@ -1603,6 +1611,10 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 				var respBody []byte
 				switch streamType {
 				case 96:
+					if plistInt(stream["ct"]) != int(wantCT) || plistInt(stream["spf"]) != int(wantSPF) || plistInt(stream["audioFormat"]) != int(wantFormat) {
+						serverErr <- fmt.Errorf("audio descriptor = %#v, want codec %d", stream, wantCodec)
+						return
+					}
 					audioPrepared = true
 					if test.controlFirst {
 						if len(setup) != 1 {
@@ -1776,7 +1788,7 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 	// -no-audio is also the escape hatch for receivers that advertise no screen
 	// audio codec we can encode. Timing and video setup must remain usable.
 	screenStreamFormats := FormatMask(0x40000) // ALAC
-	if noAudio {
+	if noAudio || test.controlFirst {
 		screenStreamFormats = 0x800000 // deliberately unsupported
 	}
 	client.info = &ReceiverInfo{
@@ -1793,7 +1805,7 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 		client.info.SourceVersion = "120.2.0"
 	}
 
-	session, err := client.SetupMirror(ctx, StreamConfig{FPS: 30, NoAudio: noAudio})
+	session, err := client.SetupMirror(ctx, StreamConfig{FPS: 30, NoAudio: noAudio, PreferredAudioCodec: AudioCodecALAC})
 	if err != nil {
 		t.Fatalf("SetupMirror(noAudio=%v): %v", noAudio, err)
 	}
@@ -1804,6 +1816,9 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 	}
 	if !session.HasAudio() {
 		t.Fatalf("noAudio=%v: expected the negotiated audio stream state to survive setup", noAudio)
+	}
+	if got := session.AudioCodec(); got != wantCodec {
+		t.Fatalf("negotiated codec = %d, want %d", got, wantCodec)
 	}
 	if session.timestampBias != defaultVideoLatencyNormal {
 		t.Fatalf("session timestamp bias = %v, want %v", session.timestampBias, defaultVideoLatencyNormal)
