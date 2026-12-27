@@ -19,10 +19,15 @@ and drivers; the same binary can use software encoding with `-hwaccel none`.
 | TCL Roku TV | 55R617 / 7120X |
 | TCL TV | 55Q6C |
 | Hisense TV | 55H5BR, 55A6QU |
+| Sony TV | KD-65X77L |
 
 The Xiaomi 4K HDR TV (AFTBR92D74) is reported as non-functional;
 see [#4](https://github.com/omarroth/doubletake/issues/4).
 Please report confirmed working receivers and failures not covered here.
+
+The Sony KD-65X77L restarts its AirPlay service on a session TEARDOWN; use
+`-teardown stream` with it.
+See [#102](https://github.com/omarroth/doubletake/issues/102).
 
 macOS receivers may require accepting the connection on the receiving Mac.
 On a third-generation Apple TV, replace previously saved raw-protocol

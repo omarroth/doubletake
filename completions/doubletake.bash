@@ -24,6 +24,7 @@ _doubletake_complete_value()
         video-codec) _doubletake_complete_words 'auto h264 hevc' ;;
         audio-source) _doubletake_complete_words 'output monitor' ;;
         cred-backend) _doubletake_complete_words 'file keyring' ;;
+        teardown) _doubletake_complete_words 'session stream' ;;
         resolution|s) _doubletake_complete_words 'max 1280x720 1920x1080 2560x1440 3840x2160' ;;
         creds|socket|video-source) _filedir ;;
         target|port|code|device-id|fps|bitrate|target-latency-ms|port-range|x11-window-id|x11-window-name) ;;
@@ -62,7 +63,7 @@ _doubletake()
             -cred-backend|--cred-backend|-creds|--creds|-device-id|--device-id|\
             -fps|--fps|-hwaccel|--hwaccel|-port|--port|-port-range|--port-range|\
             -resolution|--resolution|-s|--s|-socket|--socket|-target|--target|\
-            -target-latency-ms|--target-latency-ms|-video-codec|--video-codec|\
+            -target-latency-ms|--target-latency-ms|-teardown|--teardown|-video-codec|--video-codec|\
             -video-source|--video-source|-x11-window-id|--x11-window-id|-x11-window-name|--x11-window-name)
                 if ((i + 1 == cword)); then option=${words[i]}; else ((i++)); fi
                 ;;
@@ -83,7 +84,7 @@ _doubletake()
     _doubletake_complete_flags \
         -audio-source -bitrate -code -cred-backend -creds -daemonize -debug \
         -device-id -fps -h -help -hwaccel -no-audio -no-video -no-cursor -pair -port \
-        -port-range -resolution -s -socket -target -target-latency-ms -test \
+        -port-range -resolution -s -socket -target -target-latency-ms -teardown -test \
         -version -video-codec -video-source -x11-window-id -x11-window-name
 }
 
