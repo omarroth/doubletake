@@ -198,10 +198,10 @@ func (clock *sharedPTPClock) mediaTimeAt(t time.Time) (uint64, uint64) {
 }
 
 func (clock *sharedPTPClock) WaitPeerReady(ctx context.Context, peer netip.Addr) error {
-	return clock.waitPeerReady(ctx, peer, nil)
+	return clock.waitPeerReady(ctx, peer, nil, nil)
 }
 
-func (clock *sharedPTPClock) waitPeerReady(ctx context.Context, peer netip.Addr, timing *audioTimingPeer) error {
+func (clock *sharedPTPClock) waitPeerReady(ctx context.Context, peer netip.Addr, timing *audioTimingPeer, downgrade <-chan error) error {
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -224,6 +224,8 @@ func (clock *sharedPTPClock) waitPeerReady(ctx context.Context, peer netip.Addr,
 			return nil
 		}
 		select {
+		case failure := <-downgrade:
+			return failure
 		case <-ctx.Done():
 		case <-clock.ctx.Done():
 		case <-ticker.C:

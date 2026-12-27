@@ -215,7 +215,8 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	}
 	downgrade := make(chan error, 1)
 	var bufferedControls chan PlaybackControl
-	timingPeer := newAudioTimingPeer(session, cfg.Buffered)
+	addr := peer.AddrPort().Addr().Unmap()
+	timingPeer := newAudioTimingPeer(session, cfg.Buffered, addr)
 	if eventPort := plistInt(session["eventPort"]); eventPort > 0 && eventPort <= 65535 {
 		if cfg.Buffered {
 			bufferedControls = make(chan PlaybackControl, 8)
@@ -288,9 +289,8 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		}
 		lockCtx, cancelLock := context.WithTimeout(ctx, timeout)
 		defer cancelLock()
-		addr := peer.AddrPort().Addr().Unmap()
 		dbg("[AUDIO] PTP grandmaster %016x", clock.clockID)
-		if err := clock.waitPeerReady(lockCtx, addr, timingPeer); err != nil {
+		if err := clock.waitPeerReady(lockCtx, addr, timingPeer, downgrade); err != nil {
 			if !errors.Is(err, context.DeadlineExceeded) || !timingPeer.canListenPassively() {
 				return nil, err
 			}
@@ -382,15 +382,33 @@ func (client *AirPlayClient) setAudioPeers(uri string, info *ReceiverInfo, peers
 // A shared grandmaster can have several sessions. Keep the negotiated
 // peer state per session, separate from observed UDP timing exchanges.
 type audioTimingPeer struct {
+	remote           netip.Addr
 	mu               sync.RWMutex
 	pending, passive bool
 	clockID          uint64
 }
 
-func newAudioTimingPeer(session map[string]any, buffered bool) *audioTimingPeer {
-	peer, _ := session["timingPeerInfo"].(map[string]any)
-	async, _ := session["asyncPTPClockConfig"].(bool)
-	return &audioTimingPeer{pending: async && len(peer) == 0, passive: allowsPassiveAudioPTP(session, buffered), clockID: plistUint64(peer["ClockID"])}
+func newAudioTimingPeer(session map[string]any, buffered bool, remote netip.Addr) *audioTimingPeer {
+	async, present := session["asyncPTPClockConfig"]
+	p := &audioTimingPeer{remote: remote.Unmap(), pending: async == true}
+	if err := p.update(session["timingPeerInfo"]); err == nil {
+		p.passive = !buffered && (!present || async == false) && p.clockID == 0
+	}
+	return p
+}
+
+// AirPlaySupport's serialized peer dictionary can identify a peer by
+// Addresses alone. Only the connected receiver can satisfy this session's
+// pending configuration. The address list does not change UDP destinations.
+func (p *audioTimingPeer) matchesAddress(value any) bool {
+	addresses, _ := value.([]any) // binary plist array
+	for _, raw := range addresses {
+		address, _ := raw.(string)
+		if addr, err := netip.ParseAddr(address); err == nil && addr.Unmap() == p.remote {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *audioTimingPeer) update(value any) error {
@@ -400,7 +418,7 @@ func (p *audioTimingPeer) update(value any) error {
 		return errors.New("invalid timing peer ClockID")
 	}
 	name, _ := info["ID"].(string)
-	if id == 0 && name == "" {
+	if id == 0 && name == "" && !p.matchesAddress(info["Addresses"]) {
 		return errors.New("missing timing peer identity")
 	}
 	p.mu.Lock()
@@ -426,18 +444,6 @@ func (p *audioTimingPeer) acceptsExchange(id uint64) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return !p.pending && (p.clockID == 0 || p.clockID == id)
-}
-
-func allowsPassiveAudioPTP(session map[string]any, buffered bool) bool {
-	peer, ok := session["timingPeerInfo"].(map[string]any)
-	if buffered || !ok || len(peer) == 0 {
-		return false
-	}
-	if async, present := session["asyncPTPClockConfig"]; present && async != false {
-		return false
-	}
-	_, hasClock := peer["ClockID"]
-	return !hasClock
 }
 
 // Only consider a silent, registered peer after the normal readiness wait.
