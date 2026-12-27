@@ -445,7 +445,6 @@ func (client *AirPlayClient) setupRealtimeAudio(uri string, lead time.Duration, 
 	}
 	stream.ssrc = sessionID
 	stream.announceFlags = 7
-	stream.directPlayout = true
 	stream.markFirstPacket = true
 	if ptp {
 		stream.ssrc = 0

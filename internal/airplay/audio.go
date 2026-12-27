@@ -743,7 +743,6 @@ type AudioStream struct {
 	historyMu          sync.RWMutex
 	markFirstPacket    bool
 	announceFlags      uint16
-	directPlayout      bool
 	packetHistory      [audioRetransmitHistoryPackets]audioPacketHistoryEntry
 }
 
@@ -1305,28 +1304,19 @@ func (as *AudioStream) sendSyncWithLatency(timingProtocol string, networkTime, t
 		flags = 4
 	}
 	binary.BigEndian.PutUint16(packet[2:4], flags)
+	// The remote playhead trails the source RTP timebase by the current
+	// playout lead. Both positions wrap modulo 2^32. AirPlaySender 26C91
+	// converts between these timebases for both kinds of TimeAnnounce.
 	playheadRTP := rtpNow - latencySamples
-
+	binary.BigEndian.PutUint32(packet[4:8], playheadRTP)
+	binary.BigEndian.PutUint32(packet[16:20], rtpNow)
 	if timingProtocol == timingProtocolPTP {
-		// TimeAnnounce carries the same playback RTP value in rtpTime and
-		// rtpApply. The sender constructs both fields from one audio-clock sample.
 		packet[1] = audioSyncPayloadTypePTP
-		binary.BigEndian.PutUint32(packet[4:8], playheadRTP)
 		binary.BigEndian.PutUint64(packet[8:16], ptpNanoseconds(networkTime))
-		binary.BigEndian.PutUint32(packet[16:20], playheadRTP)
 		binary.BigEndian.PutUint64(packet[20:28], timelineID)
 	} else {
-		// Legacy NTP sync keeps the network-time anchor and the next media RTP
-		// position distinct. Older receivers use their separation as the
-		// advertised playout latency; collapsing both fields can leave audio
-		// silent even though SETUP and packet delivery succeed.
 		packet[1] = audioSyncPayloadTypeNTP
-		binary.BigEndian.PutUint32(packet[4:8], playheadRTP)
 		binary.BigEndian.PutUint64(packet[8:16], networkTime)
-		if as.directPlayout {
-			rtpNow = playheadRTP
-		}
-		binary.BigEndian.PutUint32(packet[16:20], rtpNow)
 	}
 
 	dbg("[AUDIO-SYNC] first=%t rtp=%d latency=%d network=0x%016x timeline=0x%016x",

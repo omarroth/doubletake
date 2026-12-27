@@ -948,8 +948,8 @@ func TestSendSyncPacketUsesPTPTimeAnnounceWithTimeline(t *testing.T) {
 	if got := binary.BigEndian.Uint32(packet[4:8]); got != 4000 {
 		t.Fatalf("PTP network-time RTP = %d, want 4000", got)
 	}
-	if got := binary.BigEndian.Uint32(packet[16:20]); got != 4000 {
-		t.Fatalf("PTP apply RTP = %d, want 4000", got)
+	if got := binary.BigEndian.Uint32(packet[16:20]); got != rtpTime {
+		t.Fatalf("PTP apply RTP = %d, want %d", got, rtpTime)
 	}
 	if got := binary.BigEndian.Uint64(packet[8:16]); got != 1500000000 {
 		t.Fatalf("PTP timestamp = %d ns, want 1500000000", got)
@@ -971,8 +971,8 @@ func TestSendSyncPacketWrapsLatencyAdjustedRTP(t *testing.T) {
 	if got := binary.BigEndian.Uint32(packet[4:8]); got != want {
 		t.Fatalf("wrapped network-time RTP = %#x, want %#x", got, want)
 	}
-	if got := binary.BigEndian.Uint32(packet[16:20]); got != want {
-		t.Fatalf("wrapped apply RTP = %#x, want %#x", got, want)
+	if got := binary.BigEndian.Uint32(packet[16:20]); got != rtpTime {
+		t.Fatalf("wrapped apply RTP = %#x, want %#x", got, rtpTime)
 	}
 }
 
