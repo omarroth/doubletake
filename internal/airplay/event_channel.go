@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -284,9 +285,57 @@ func handleEventRequest(request eventRequest, clock *mediaClock, keyFrames chan<
 	return handleMirrorEvent(request, clock, keyFrames, receivedAt, nil)
 }
 
+// AirPlay's dvlc event reports a normalized slider, independently of mute.
+// Keep just the latest state. Event acknowledgments must never wait for a
+// volume request on the control connection, even when the TV sends the event
+// before replying to that request.
+type receiverVolumeEvents struct {
+	mu      sync.Mutex
+	pending *receiverVolumeUpdate
+}
+
+type receiverVolumeUpdate struct {
+	db             float64
+	muted, hasMute bool
+}
+
+func (v *receiverVolumeEvents) receive(command map[string]any) error {
+	modern, _ := command["modernMediaRemoteCommand"].(string)
+	if modern != "" || command["value"] != "dvlc" {
+		return nil
+	}
+	slider, ok := plistNumericValue(command["volume"])
+	if !ok || math.IsNaN(slider) || slider < 0 || slider > 1 {
+		return errors.New("invalid device volume slider")
+	}
+	muted, hasMute := command["isMuted"].(bool)
+	if _, present := command["isMuted"]; present && !hasMute {
+		return errors.New("invalid device mute state")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !hasMute && v.pending != nil {
+		muted, hasMute = v.pending.muted, v.pending.hasMute
+	}
+	v.pending = &receiverVolumeUpdate{db: airPlayMinimumVolumeDB * (1 - slider), muted: muted, hasMute: hasMute}
+	return nil
+}
+
+func (v *receiverVolumeEvents) take() *receiverVolumeUpdate {
+	if v == nil {
+		return nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	update := v.pending
+	v.pending = nil
+	return update
+}
+
 // Keep event snapshots independent of the RTSP client's setup and pairing state.
 // The event reader can run concurrently with /info and the capture worker.
 type mirrorEvents struct {
+	volume                    receiverVolumeEvents
 	session                   *MirrorSession
 	failure                   error
 	mu                        sync.Mutex
@@ -410,6 +459,11 @@ func handleMirrorEvent(request eventRequest, clock *mediaClock, keyFrames chan<-
 	}
 	commandType, _ := command["type"].(string)
 	switch commandType {
+	case "sendMediaRemoteCommand":
+		if events != nil {
+			return events.volume.receive(command)
+		}
+		return nil
 	case "handleSessionDowngrade":
 		if events == nil {
 			return nil

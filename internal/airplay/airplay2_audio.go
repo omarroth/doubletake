@@ -217,6 +217,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	if timingPort := plistInt(session["timingPort"]); clock == nil && timingPort > 0 && timingPort <= 65535 {
 		go sendNTPTimingProbesWithClock(timingCtx, timing, client.sessionPeerHost(), timingPort, nowNTP)
 	}
+	volumeEvents := &receiverVolumeEvents{}
 	downgrade := make(chan error, 1)
 	var bufferedControls chan PlaybackControl
 	addr := peer.AddrPort().Addr().Unmap()
@@ -241,6 +242,9 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 				default:
 				}
 			case "sendMediaRemoteCommand":
+				if err := volumeEvents.receive(command); err != nil {
+					return err
+				}
 				if bufferedControls != nil {
 					receivePlaybackMediaRemote(command, bufferedControls)
 				}
@@ -329,7 +333,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	return &AudioOnlySession{
 		client: client, stream: stream, buffered: buffered, timing: timing, event: event, uri: uri, airPlay2: true, releaseClock: releaseClock,
 		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: !cfg.Buffered,
-		bufferedControls: bufferedControls, downgrade: downgrade,
+		bufferedControls: bufferedControls, downgrade: downgrade, volumeEvents: volumeEvents,
 		playback: audioPlayback{
 			now: time.Now, timingProtocol: timingProtocol, clockAt: clockAt,
 			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,

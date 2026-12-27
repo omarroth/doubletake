@@ -1056,6 +1056,11 @@ func TestApplyInitialVolumeHeuristicsMatchesAppleFamilyPolicy(t *testing.T) {
 		wantAdjusted   bool
 	}{
 		{
+			name: "Apple TV preserves mute sentinel", info: &ReceiverInfo{Model: "AppleTV14,1"},
+			state: receiverVolumeState{volumeDB: airPlayMutedVolumeDB, known: true}, wantFamily: "Apple TV",
+			wantMuted: true, wantVolumeDB: airPlayDefaultVolumeDB,
+		},
+		{
 			name: "Apple TV preserves zero", info: &ReceiverInfo{Model: "AppleTV14,1"},
 			state: receiverVolumeState{volumeDB: 0, known: true}, wantFamily: "Apple TV",
 			wantAdjustment: initialVolumeAdjustmentLoud,
@@ -1258,6 +1263,14 @@ func TestSetupMirrorWithAudioFetchesOmittedReceiverVolume(t *testing.T) {
 	})
 }
 
+func TestSetupMirrorWithAudioKeepsMuteWhenFetchingVolume(t *testing.T) {
+	testSetupMirrorAudioSessionNegotiation(t, audioSessionCase{
+		initialMuted:  true,
+		fetchVolume:   testFloat64(-12),
+		wantSetVolume: testFloat64(airPlayMutedVolumeDB),
+	})
+}
+
 func TestSetupMirrorPreparesAudioBeforeStreamSetup(t *testing.T) {
 	for _, rejectEarly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rejectEarly=%t", rejectEarly), func(t *testing.T) {
@@ -1391,6 +1404,7 @@ type audioSessionCase struct {
 	model             string
 	manufacturer      string
 	features          uint64
+	initialMuted      bool
 	initialVolume     *float64
 	fetchVolume       *float64
 	wantSetVolume     *float64
@@ -1818,6 +1832,9 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 		Manufacturer:     test.manufacturer,
 		Features:         test.features,
 		SupportedFormats: StreamFormats{ScreenStream: screenStreamFormats},
+	}
+	if test.initialMuted {
+		client.info.InitialMuted, client.info.InitialMutedKnown = true, true
 	}
 	if test.initialVolume != nil {
 		client.info.InitialVolume = *test.initialVolume

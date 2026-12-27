@@ -38,6 +38,7 @@ type AudioOnlySession struct {
 	buffered         *bufferedAudioStream
 	bufferedControls <-chan PlaybackControl
 	downgrade        <-chan error
+	volumeEvents     *receiverVolumeEvents
 	timing           net.PacketConn
 	event            net.Conn
 	airPlay2         bool
@@ -485,12 +486,28 @@ func (s *AudioOnlySession) requestLocked(method, uri, contentType string, body [
 	return response, err
 }
 
+// Apply device-side changes while holding s.mu. Classic RAOP has no
+// reverse event channel and continues to use GET_PARAMETER.
+func (s *AudioOnlySession) applyVolumeEvent() *receiverVolumeUpdate {
+	update := s.volumeEvents.take()
+	if update == nil {
+		return nil
+	}
+	if update.hasMute && !update.muted {
+		s.restore = nil
+	} else if s.restore != nil || update.muted {
+		s.restore = &update.db
+	}
+	return update
+}
+
 func (s *AudioOnlySession) matchOutputVolume(volume float64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.volumeMatched && volume == s.matchedVolume {
 		return nil
 	}
+	s.applyVolumeEvent()
 	if s.restore != nil {
 		// A daemon mute remains active even when the local volume changes.
 		*s.restore = volume
@@ -505,17 +522,23 @@ func (s *AudioOnlySession) matchOutputVolume(volume float64) error {
 func (s *AudioOnlySession) SetAudioMuted(muted bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	update := s.applyVolumeEvent()
 	if muted {
 		if s.restore != nil {
 			return nil
 		}
-		body, err := s.requestLocked("GET_PARAMETER", s.uri, "text/parameters", []byte("volume\r\n"))
-		if err != nil {
-			return fmt.Errorf("read RAOP volume: %w", err)
-		}
-		previous, err := parseReceiverVolume(body)
-		if err != nil {
-			return err
+		var previous float64
+		if update != nil {
+			previous = update.db
+		} else {
+			body, err := s.requestLocked("GET_PARAMETER", s.uri, "text/parameters", []byte("volume\r\n"))
+			if err != nil {
+				return fmt.Errorf("read RAOP volume: %w", err)
+			}
+			previous, err = parseReceiverVolume(body)
+			if err != nil {
+				return err
+			}
 		}
 		if _, err := s.requestLocked("SET_PARAMETER", s.uri, "text/parameters", audioVolumeBody(airPlayMutedVolumeDB)); err != nil {
 			return err
@@ -534,7 +557,15 @@ func (s *AudioOnlySession) SetAudioMuted(muted bool) error {
 }
 
 func (s *AudioOnlySession) ReceiverVolume() (float64, error) {
-	body, err := s.request("GET_PARAMETER", s.uri, "text/parameters", []byte("volume\r\n"))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if update := s.applyVolumeEvent(); update != nil {
+		if s.restore != nil {
+			return airPlayMutedVolumeDB, nil
+		}
+		return update.db, nil
+	}
+	body, err := s.requestLocked("GET_PARAMETER", s.uri, "text/parameters", []byte("volume\r\n"))
 	if err != nil {
 		return 0, err
 	}
@@ -547,6 +578,7 @@ func (s *AudioOnlySession) SetReceiverVolume(db float64) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.applyVolumeEvent()
 	if s.restore != nil {
 		*s.restore = db
 		return nil

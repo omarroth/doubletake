@@ -85,7 +85,8 @@ func (s receiverVolumeState) needsInitialSend() bool {
 
 func receiverVolumeFromInfo(info *ReceiverInfo) receiverVolumeState {
 	if info == nil || !info.InitialVolumeKnown {
-		return receiverVolumeState{volumeDB: airPlayDefaultVolumeDB, source: "missing initialVolume"}
+		return receiverVolumeState{volumeDB: airPlayDefaultVolumeDB, source: "missing initialVolume",
+			muted: info != nil && info.InitialMutedKnown && info.InitialMuted}
 	}
 	return receiverVolumeState{
 		volumeDB: info.InitialVolume,
@@ -130,6 +131,13 @@ func applyInitialVolumeHeuristics(info *ReceiverInfo, state receiverVolumeState)
 	state.family = family
 	state.resendOnStart = supported&initialVolumeResendOnStart != 0
 
+	// A mute sentinel is not a quiet playback level. Preserve the mute
+	// before applying any family-specific gain adjustment.
+	if state.known && state.volumeDB == airPlayMutedVolumeDB {
+		state.volumeDB, state.muted = airPlayDefaultVolumeDB, true
+		return state
+	}
+
 	adjustment := initialVolumeAdjustment(0)
 	targetDB := state.volumeDB
 	if !state.known || math.IsNaN(state.volumeDB) || math.IsInf(state.volumeDB, 0) {
@@ -155,12 +163,6 @@ func applyInitialVolumeHeuristics(info *ReceiverInfo, state receiverVolumeState)
 		state.volumeDB = targetDB
 		state.known = true
 		state.adjusted = true
-	}
-	// A receiver may report only the -144 dB mute sentinel, without a separate
-	// isMuted value. Retain a useful unmute level while preserving that state.
-	if !state.adjusted && state.known && state.volumeDB == airPlayMutedVolumeDB {
-		state.volumeDB = airPlayDefaultVolumeDB
-		state.muted = true
 	}
 	return state
 }
@@ -1406,10 +1408,10 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 			// Apple's parser substitutes -20 dB for a successful but malformed
 			// GetVolume response. Do the same, while keeping a protocol refusal
 			// above non-fatal for broader receiver compatibility.
-			receiverVolume = receiverVolumeState{volumeDB: math.NaN(), source: "malformed GET_PARAMETER"}
+			receiverVolume.volumeDB, receiverVolume.source = math.NaN(), "malformed GET_PARAMETER"
 			dbg("[SETUP] invalid GET_PARAMETER volume response: %v", parseErr)
 		} else {
-			receiverVolume = receiverVolumeState{volumeDB: volumeDB, known: true, source: "GET_PARAMETER"}
+			receiverVolume.volumeDB, receiverVolume.known, receiverVolume.source = volumeDB, true, "GET_PARAMETER"
 			dbg("[SETUP] initial receiver volume fetched: %.3f dB", volumeDB)
 		}
 	}
@@ -1427,6 +1429,12 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	// need no SET_PARAMETER.
 	if cfg.NoAudio {
 		dbg("[SETUP] no-audio session: skipping SET_PARAMETER volume")
+	} else if update := events.volume.take(); update != nil {
+		// A live adjustment supersedes the provisional /info level.
+		receiverVolume.volumeDB, receiverVolume.known = update.db, true
+		if update.hasMute {
+			receiverVolume.muted = update.muted
+		}
 	} else if receiverVolume.needsInitialSend() {
 		volumeDB := receiverVolume.volumeDB
 		if receiverVolume.muted {
@@ -1466,6 +1474,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		noAudio:               cfg.NoAudio,
 		receiverVolumeDB:      normalizeOutgoingVolume(receiverVolume.volumeDB),
 		receiverVolumeDBKnown: receiverVolume.known,
+		receiverMuted:         receiverVolume.muted,
 		sessionURI:            audioURI,
 		timingConn:            timingConn,
 		timestampBias:         latencies.video,
@@ -2660,6 +2669,22 @@ func (s *MirrorSession) PlayoutTiming() (clock string, video, audio time.Duratio
 	return s.timingProtocol, s.timestampBias, audio
 }
 
+// Called with receiverVolumeMu held, before issuing a local command.
+func (s *MirrorSession) applyVolumeEvent() bool {
+	if s.events == nil {
+		return false
+	}
+	update := s.events.volume.take()
+	if update == nil {
+		return false
+	}
+	s.receiverVolumeDB, s.receiverVolumeDBKnown = update.db, true
+	if update.hasMute {
+		s.receiverMuted = update.muted
+	}
+	return true
+}
+
 // SetAudioMuted updates mirrored audio volume on the receiver. AirPlay uses
 // -144 dB as its mute sentinel. Unmute restores the last known playback level.
 func (s *MirrorSession) SetAudioMuted(muted bool) error {
@@ -2675,6 +2700,7 @@ func (s *MirrorSession) SetAudioMuted(muted bool) error {
 
 	s.receiverVolumeMu.Lock()
 	defer s.receiverVolumeMu.Unlock()
+	s.applyVolumeEvent()
 	volumeDB := s.receiverVolumeDB
 	if !s.receiverVolumeDBKnown {
 		volumeDB = airPlayDefaultVolumeDB
@@ -2697,6 +2723,12 @@ func (s *MirrorSession) ReceiverVolume() (float64, error) {
 	}
 	s.receiverVolumeMu.Lock()
 	defer s.receiverVolumeMu.Unlock()
+	if s.applyVolumeEvent() {
+		if s.receiverMuted {
+			return airPlayMutedVolumeDB, nil
+		}
+		return s.receiverVolumeDB, nil
+	}
 	body, err := s.requestReceiverVolume("GET_PARAMETER", []byte("volume\r\n"))
 	if err != nil {
 		return 0, err
@@ -2719,6 +2751,7 @@ func (s *MirrorSession) SetReceiverVolume(db float64) error {
 	}
 	s.receiverVolumeMu.Lock()
 	defer s.receiverVolumeMu.Unlock()
+	s.applyVolumeEvent()
 	if !s.receiverMuted {
 		if _, err := s.requestReceiverVolume("SET_PARAMETER", audioVolumeBody(db)); err != nil {
 			return err

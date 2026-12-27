@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/cipher"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"testing"
@@ -388,5 +389,118 @@ func TestSharedLiveCanvasLimits(t *testing.T) {
 	update(b, 320, 180)
 	if len(runtime.changes) != 2 || runtime.changes[0] != (canvasSize{640, 360}) || runtime.changes[1] != (canvasSize{1600, 900}) {
 		t.Fatalf("changes %+v", runtime.changes)
+	}
+}
+
+func TestReceiverVolumeEvents(t *testing.T) {
+	var events receiverVolumeEvents
+	update := func(value any, muted any) error {
+		command := map[string]any{"value": "dvlc", "volume": value}
+		if muted != nil {
+			command["isMuted"] = muted
+		}
+		return events.receive(command)
+	}
+	for _, test := range []struct{ slider, want float64 }{{0, -30}, {0.25, -22.5}, {0.5, -15}, {1, 0}} {
+		if err := update(test.slider, false); err != nil {
+			t.Fatal(err)
+		}
+		got := events.take()
+		if got == nil || got.db != test.want || !got.hasMute || got.muted {
+			t.Fatalf("slider %v yielded %+v", test.slider, got)
+		}
+	}
+	if err := update(0.25, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := update(0.75, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []any{nil, "1", -1, 1.2, math.NaN(), math.Inf(1)} {
+		if update(invalid, false) == nil {
+			t.Fatalf("accepted slider %v", invalid)
+		}
+	}
+	if update(0.5, "no") == nil {
+		t.Fatal("accepted invalid mute")
+	}
+	if err := events.receive(map[string]any{"modernMediaRemoteCommand": "1", "value": "dvlc", "volume": 1}); err != nil {
+		t.Fatal(err)
+	}
+	if got := events.take(); got == nil || !got.hasMute || !got.muted || got.db != -7.5 || events.take() != nil {
+		t.Fatalf("coalesced volume = %+v", got)
+	}
+}
+
+func TestMirrorVolumeEventDuringMute(t *testing.T) {
+	client, receiver := net.Pipe()
+	defer client.Close()
+	defer receiver.Close()
+	_ = receiver.SetDeadline(time.Now().Add(2 * time.Second))
+	events := &mirrorEvents{}
+	session := &MirrorSession{client: &AirPlayClient{conn: client}, sessionURI: "rtsp://receiver/1", events: events, receiverVolumeDBKnown: true, receiverVolumeDB: -10}
+	reader := bufio.NewReader(receiver)
+	done := make(chan error, 1)
+	go func() { done <- session.SetAudioMuted(true) }()
+	req, err := readRTSPTestRequest(reader)
+	if err != nil || string(req.body) != string(audioVolumeBody(airPlayMutedVolumeDB)) {
+		t.Fatalf("mute %v, %v", req, err)
+	}
+	// The TV waits for its event acknowledgement before answering SET_PARAMETER.
+	body, err := plist.Marshal(map[string]any{"type": "sendMediaRemoteCommand", "value": "dvlc", "volume": 0.25, "isMuted": true}, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := handleMirrorEvent(eventRequest{method: "POST", path: "/command", body: body}, nil, nil, time.Now(), events); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRTSPTestResponse(receiver, 200, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := session.ReceiverVolume(); err != nil || got != airPlayMutedVolumeDB {
+		t.Fatalf("mute state %v, %v", got, err)
+	}
+	go func() { done <- session.SetAudioMuted(false) }()
+	req, err = readRTSPTestRequest(reader)
+	if err != nil || req.method != "SET_PARAMETER" || string(req.body) != string(audioVolumeBody(-22.5)) {
+		t.Fatalf("unmute %v, %v", req, err)
+	}
+	if err := writeRTSPTestResponse(receiver, 200, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAudioOnlyDeviceMuteAndRestore(t *testing.T) {
+	client, receiver := net.Pipe()
+	defer client.Close()
+	defer receiver.Close()
+	_ = receiver.SetDeadline(time.Now().Add(2 * time.Second))
+	session := &AudioOnlySession{client: &AirPlayClient{conn: client}, uri: "rtsp://receiver/2", volumeEvents: &receiverVolumeEvents{}, rtspTimeout: time.Second}
+	if err := session.volumeEvents.receive(map[string]any{"value": "dvlc", "volume": 0.5, "isMuted": true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := session.ReceiverVolume(); err != nil || got != airPlayMutedVolumeDB {
+		t.Fatalf("mute state %v, %v", got, err)
+	}
+	if err := session.SetReceiverVolume(-8); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- session.SetAudioMuted(false) }()
+	req, err := readRTSPTestRequest(bufio.NewReader(receiver))
+	if err != nil || req.method != "SET_PARAMETER" || string(req.body) != string(audioVolumeBody(-8)) {
+		t.Fatalf("unmute %v, %v", req, err)
+	}
+	if err := writeRTSPTestResponse(receiver, 200, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
