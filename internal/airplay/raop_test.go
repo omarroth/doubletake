@@ -84,3 +84,33 @@ func TestRAOPMatchesLocalVolumeAndPreservesDaemonMute(t *testing.T) {
 	}
 	assertVolume(airPlayMutedVolumeDB)
 }
+
+func TestRAOPSessionTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		header string
+		want   time.Duration
+	}{
+		{"abc", 20 * time.Second},
+		{"abc;timeout=60", 20 * time.Second},
+		{" abc ;extra=value; Timeout = 15 ", 7500 * time.Millisecond},
+		{"abc;timeout=1", 500 * time.Millisecond},
+		{"abc;timeout=0", 20 * time.Second},
+		{"abc;timeout=invalid", 20 * time.Second},
+		{"abc;timeout=99999999999999999999", 20 * time.Second},
+	} {
+		id, interval := parseRAOPSession(tc.header)
+		if id != "abc" || interval != tc.want {
+			t.Fatalf("%q yielded %q and %v, want abc and %v", tc.header, id, interval, tc.want)
+		}
+	}
+}
+
+func TestRAOPTransportPortOverflow(t *testing.T) {
+	if _, _, _, err := parseRAOPTransport("RTP/AVP/UDP;server_port=65536;control_port=5001"); err == nil {
+		t.Fatal("out-of-range media port was accepted")
+	}
+	data, control, timing, err := parseRAOPTransport("RTP/AVP/UDP;server_port=65535;control_port=5001;timing_port=65536")
+	if err != nil || data != 65535 || control != 5001 || timing != 0 {
+		t.Fatalf("unexpected transport %d/%d/%d, %v", data, control, timing, err)
+	}
+}

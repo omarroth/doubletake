@@ -45,17 +45,18 @@ type AudioOnlySession struct {
 	headers          map[string]string
 	playback         audioPlayback
 
-	stopTiming     context.CancelFunc
-	releaseClock   func()
-	timingDone     <-chan struct{}
-	closeOnce      sync.Once
-	closeErr       error
-	mu             sync.Mutex
-	restore        *float64
-	matchedVolume  float64
-	volumeMatched  bool
-	canMatchVolume bool
-	rtspTimeout    time.Duration
+	stopTiming        context.CancelFunc
+	releaseClock      func()
+	timingDone        <-chan struct{}
+	closeOnce         sync.Once
+	closeErr          error
+	mu                sync.Mutex
+	restore           *float64
+	matchedVolume     float64
+	volumeMatched     bool
+	canMatchVolume    bool
+	rtspTimeout       time.Duration
+	keepAliveInterval time.Duration
 }
 
 // OpenRAOP negotiates ALAC and the advertised classic UDP transport.
@@ -195,8 +196,7 @@ func OpenRAOP(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig) (*
 	if err != nil {
 		return nil, fmt.Errorf("RAOP SETUP: %w", err)
 	}
-	session, _, _ := strings.Cut(reply["session"], ";")
-	session = strings.TrimSpace(session)
+	session, keepAlive := parseRAOPSession(reply["session"])
 	if session == "" {
 		return nil, errors.New("RAOP SETUP omitted the session identifier")
 	}
@@ -252,7 +252,7 @@ func OpenRAOP(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig) (*
 	owned = true
 	dbg("[RAOP] realtime media negotiated with NTP timing")
 	return &AudioOnlySession{
-		client: client, stream: stream, timing: timing, uri: uri, headers: headers,
+		client: client, stream: stream, timing: timing, uri: uri, headers: headers, keepAliveInterval: keepAlive,
 		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: canSetVolume,
 		playback: audioPlayback{
 			now: time.Now, timingProtocol: timingProtocolNTP,
@@ -310,6 +310,27 @@ func raopTXTContains(list, value string) bool {
 	return false
 }
 
+// Keep the usual 20-second OPTIONS cadence for long-lived sessions. For
+// shorter RTSP timeouts, leave half the advertised lifetime for a retry or
+// scheduling delays. The timeout parameter is never part of the session ID.
+func parseRAOPSession(header string) (string, time.Duration) {
+	id, params, _ := strings.Cut(header, ";")
+	interval := 20 * time.Second
+	for _, param := range strings.Split(params, ";") {
+		key, value, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "timeout") {
+			continue
+		}
+		seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
+		if err == nil && seconds > 0 {
+			if half := time.Duration(seconds) * time.Second / 2; half < interval {
+				interval = half
+			}
+		}
+	}
+	return strings.TrimSpace(id), interval
+}
+
 func parseRAOPTransport(header string) (data, control, timing int, err error) {
 	protocol, fields, _ := strings.Cut(header, ";")
 	if !strings.EqualFold(strings.TrimSpace(protocol), "RTP/AVP/UDP") {
@@ -317,7 +338,10 @@ func parseRAOPTransport(header string) (data, control, timing int, err error) {
 	}
 	for _, field := range strings.Split(fields, ";") {
 		key, value, _ := strings.Cut(field, "=")
-		port, _ := strconv.ParseUint(strings.TrimSpace(value), 10, 16)
+		port, parseErr := strconv.ParseUint(strings.TrimSpace(value), 10, 16)
+		if parseErr != nil {
+			port = 0 // ParseUint returns 65535 on overflow.
+		}
 		switch strings.ToLower(strings.TrimSpace(key)) {
 		case "server_port":
 			data = int(port)
@@ -411,9 +435,11 @@ func (s *AudioOnlySession) runAudioStream(ctx context.Context, stopMedia func(),
 	}
 	mediaDone := make(chan error, 1)
 	go func() { mediaDone <- play(ctx) }()
-	interval := 20 * time.Second
+	interval := s.keepAliveInterval
 	if s.airPlay2 {
 		interval = 2 * time.Second
+	} else if interval <= 0 {
+		interval = 20 * time.Second
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
