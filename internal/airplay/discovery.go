@@ -136,6 +136,10 @@ func BrowseAirPlayDevices(ctx context.Context, onDevice func(AirPlayDevice)) err
 		return errNoAirPlayMDNSInterfaces
 	}
 
+	return browseAirPlayOnInterfaces(ctx, ifaces, traffic, onDevice)
+}
+
+func browseAirPlayOnInterfaces(ctx context.Context, ifaces []net.Interface, traffic zeroconf.IPType, onDevice func(AirPlayDevice)) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	browse := func(service string) (<-chan *zeroconf.ServiceEntry, error) {

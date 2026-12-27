@@ -54,6 +54,7 @@ func TestAirPlay2PTPAudioSharesClockAcrossRooms(t *testing.T) {
 		observed       atomic.Uint64
 		delayResponses atomic.Uint32
 		clockOffset    atomic.Int64
+		stop           context.CancelFunc
 		done           chan error
 		frames         chan audioFrame
 	}
@@ -142,7 +143,10 @@ func TestAirPlay2PTPAudioSharesClockAcrossRooms(t *testing.T) {
 		}
 		defer tap.Stop()
 		room.done = make(chan error, 1)
-		go func() { room.done <- session.Stream(ctx, tap) }()
+		streamCtx, stop := context.WithCancel(ctx)
+		room.stop = stop
+		defer stop()
+		go func() { room.done <- session.Stream(streamCtx, tap) }()
 	}
 	if first, second := rooms[0].observed.Load(), rooms[1].observed.Load(); first == 0 || first != second || binds != 1 {
 		t.Fatalf("receivers did not share one clock (IDs %x and %x, %d binds)", first, second, binds)
@@ -188,10 +192,32 @@ func TestAirPlay2PTPAudioSharesClockAcrossRooms(t *testing.T) {
 			matched++
 		}
 	}
-	cancel()
-	for _, room := range rooms {
-		<-room.done
-		_ = room.session.Close()
+	// Leave the first room without shutting down the group's clock. Require
+	// fresh timing exchanges and media packets beyond the buffered playout.
+	rooms[0].stop()
+	<-rooms[0].done
+	if err := rooms[0].session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	remaining := rooms[1]
+	if pool.users != 1 || pool.clock == nil || pool.clock.clockID != remaining.observed.Load() {
+		t.Fatal("first disconnect disturbed the remaining room's clock")
+	}
+	replies := remaining.delayResponses.Load()
+	packets := remaining.receiver.Stats().AudioPackets
+	for remaining.delayResponses.Load() < replies+3 || remaining.receiver.Stats().AudioPackets < packets+10 {
+		select {
+		case err := <-remaining.done:
+			t.Fatalf("remaining stream ended after peer disconnect: %v", err)
+		case <-ctx.Done():
+			t.Fatal("remaining room stopped receiving PTP replies or audio")
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	remaining.stop()
+	<-remaining.done
+	if err := remaining.session.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if pool.clock != nil || pool.users != 0 {
 		t.Fatal("final session did not release PTP sockets")

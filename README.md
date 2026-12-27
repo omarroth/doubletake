@@ -277,7 +277,9 @@ doubletake ctl disconnect 192.168.1.77
 doubletake ctl disconnect                # stop all streams
 ```
 
-The daemon shares capture and encoding where receiver formats allow it.
+Doubletake discovers receivers using multicast DNS (mDNS). The daemon sends
+media separately to each receiver and shares capture and encoding where
+receiver formats allow it. Disconnecting one room leaves the others playing.
 Use `doubletake ctl -help` for all commands.
 Use `doubletake ctl volume TARGET` to read an active receiver's level or
 `doubletake ctl volume TARGET -18` to set it in dB.

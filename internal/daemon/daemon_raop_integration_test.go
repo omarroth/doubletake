@@ -35,6 +35,10 @@ func TestDaemonRAOPAndAirPlay2AudioSharedPlayout(t *testing.T) {
 	testSharedAudioPlayout(t, sharedAudioPlayoutCase{other: airplay.ReceiverProfileRoku})
 }
 
+func TestDaemonAirPlay2SpeakersSharedPlayout(t *testing.T) {
+	testSharedAudioPlayout(t, sharedAudioPlayoutCase{other: airplay.ReceiverProfileModern, airPlay2Speaker: true})
+}
+
 func TestDaemonAirPlay2SpeakerJoinsActiveMirror(t *testing.T) {
 	if err := exec.Command("gst-inspect-1.0", "openh264enc").Run(); err != nil {
 		t.Skip("requires the OpenH264 encoder")
@@ -296,9 +300,14 @@ func testSharedAudioPlayout(t *testing.T, test sharedAudioPlayoutCase) {
 	if response := d.handleDisconnect(Request{Target: devices[0].IP}); !response.OK {
 		t.Fatalf("disconnect first room: %+v", response)
 	}
-	played := receivers[1].Stats().Playback.AudioPlayedSamples
+	// Buffered playout alone can continue after the sender has stopped.
+	// Require new packets on the surviving connection as well.
+	before := receivers[1].Stats()
 	wait("remaining room keeps playing on the same source", func() bool {
-		return receivers[1].Stats().Playback.AudioPlayedSamples > played && d.handleStatus().SharedAudio.Sources == 1
+		after := receivers[1].Stats()
+		status := d.handleStatus()
+		return after.AudioPackets >= before.AudioPackets+10 && after.Playback.AudioPlayedSamples > before.Playback.AudioPlayedSamples &&
+			len(status.Streams) == 1 && status.SharedAudio.Sources == 1 && status.SharedAudio.Encoders == 1
 	})
 	if response := d.handleDisconnect(Request{}); !response.OK {
 		t.Fatalf("disconnect all: %+v", response)
