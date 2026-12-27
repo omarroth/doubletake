@@ -565,6 +565,7 @@ func (c *AirPlayClient) teardownFailedMirrorSetup(uri string, timeout time.Durat
 	if c.conn == nil {
 		return fmt.Errorf("control connection is nil")
 	}
+	defer func() { c.rtspSession = "" }()
 	deadline := time.Now().Add(timeout)
 	extraHeaders := map[string]string(nil)
 	if authHeader, ok := c.preemptiveAuthHeader("TEARDOWN", uri); ok {
@@ -589,7 +590,7 @@ func (c *AirPlayClient) teardownFailedMirrorSetup(uri string, timeout time.Durat
 	return err
 }
 
-// failedSetupTeardownOnce is the bounded counterpart of rtspRequestOnce for
+// failedSetupTeardownOnce is the bounded counterpart of httpRequestOnce for
 // the single cleanup request above. The absolute deadline is shared by a
 // possible Digest retry.
 func (c *AirPlayClient) failedSetupTeardownOnce(uri string, extraHeaders map[string]string, deadline time.Time) (map[string]string, bool, error) {
@@ -598,9 +599,7 @@ func (c *AirPlayClient) failedSetupTeardownOnce(uri string, extraHeaders map[str
 	fmt.Fprintf(&request, "TEARDOWN %s RTSP/1.0\r\n", uri)
 	fmt.Fprintf(&request, "CSeq: %d\r\n", seq)
 	fmt.Fprintf(&request, "User-Agent: %s\r\n", airPlayUserAgent)
-	for key, value := range extraHeaders {
-		fmt.Fprintf(&request, "%s: %s\r\n", key, value)
-	}
+	c.writeSessionHeaders(&request, extraHeaders)
 	fmt.Fprintf(&request, "Content-Length: 0\r\n\r\n")
 
 	data := request.Bytes()

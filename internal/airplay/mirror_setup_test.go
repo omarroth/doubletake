@@ -224,7 +224,12 @@ func TestSetupMirrorDigestRetryReusesStartedVideoPreparation(t *testing.T) {
 				serverErr <- fmt.Errorf("retried control SETUP omitted cached Digest authorization")
 				return
 			}
-			if err := writeRTSPTestResponse(conn, 200, nil, responseBody); err != nil {
+			if control.headers["session"] != "" {
+				serverErr <- fmt.Errorf("control SETUP retained an old RTSP session")
+				return
+			}
+			token := fmt.Sprintf("receiver-%d", attempt)
+			if err := writeRTSPTestResponse(conn, 200, map[string]string{"Session": token + ";timeout=30"}, responseBody); err != nil {
 				serverErr <- err
 				return
 			}
@@ -234,13 +239,17 @@ func TestSetupMirrorDigestRetryReusesStartedVideoPreparation(t *testing.T) {
 				serverErr <- fmt.Errorf("read stream SETUP %d: %w", attempt+1, err)
 				return
 			}
+			if streamSetup.headers["session"] != token {
+				serverErr <- fmt.Errorf("stream SETUP session = %q, want %q", streamSetup.headers["session"], token)
+				return
+			}
 			if streamSetup.method != "SETUP" {
 				serverErr <- fmt.Errorf("request after control SETUP %d = %s, want stream SETUP", attempt+1, streamSetup.method)
 				return
 			}
 			if attempt == 0 {
 				if err := writeRTSPTestResponse(conn, 401, map[string]string{
-					"WWW-Authenticate": `Digest realm="airplay", nonce="late-challenge"`,
+					"WWW-Authenticate": `Digest realm="airplay", nonce="late-challenge"`, "Session": "rejected",
 				}, nil); err != nil {
 					serverErr <- err
 					return
@@ -248,6 +257,10 @@ func TestSetupMirrorDigestRetryReusesStartedVideoPreparation(t *testing.T) {
 				teardown, err := readRTSPTestRequest(reader)
 				if err != nil {
 					serverErr <- fmt.Errorf("read failed-setup TEARDOWN: %w", err)
+					return
+				}
+				if teardown.headers["session"] != token {
+					serverErr <- fmt.Errorf("failed setup cleanup lost the accepted session")
 					return
 				}
 				if teardown.method != "TEARDOWN" || teardown.uri != control.uri {
@@ -1595,7 +1608,7 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 						serverErr <- fmt.Errorf("marshal control response: %w", err)
 						return
 					}
-					if err := writeRTSPTestResponse(conn, 200, nil, respBody); err != nil {
+					if err := writeRTSPTestResponse(conn, 200, map[string]string{"Session": "mirror-token;timeout=30"}, respBody); err != nil {
 						serverErr <- err
 						return
 					}
@@ -1890,6 +1903,9 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 		}
 	}
 	for index, want := range wantMethods {
+		if index > 0 && test.controlFirst && got[index].headers["session"] != "mirror-token" {
+			t.Fatalf("%s lost receiver session, got %q", got[index].method, got[index].headers["session"])
+		}
 		if got[index].method != want {
 			t.Fatalf("request %d = %s, want %s", index, got[index].method, want)
 		}
@@ -1990,6 +2006,9 @@ func readRTSPTestRequest(reader *bufio.Reader) (rtspTestRequest, error) {
 			continue
 		}
 		value = strings.TrimSpace(value)
+		if strings.EqualFold(name, "Session") && headers["session"] != "" {
+			return rtspTestRequest{}, fmt.Errorf("duplicate RTSP Session header")
+		}
 		headers[strings.ToLower(name)] = value
 		if strings.EqualFold(name, "Content-Length") {
 			contentLength, err = strconv.Atoi(value)

@@ -16,7 +16,7 @@ import (
 // a matching Authorization header succeeds.
 //
 // This is the end-to-end guard for the retry. A unit test of digestRetryHeader
-// alone passes even when rtspRequestOnce drops the response headers on its
+// alone passes even when the request drops the response headers on its
 // error path, which makes an answerable challenge look unanswerable.
 func TestRTSPRequestAnswersDigestChallenge(t *testing.T) {
 	const (

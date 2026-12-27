@@ -222,12 +222,9 @@ func (r *AppleTVRemote) setupRequest(request map[string]any, response any) error
 	if err != nil {
 		return err
 	}
-	body, headers, err := r.client.rtspRequest("SETUP", r.uri, "application/x-apple-binary-plist", body, r.headers)
+	body, _, err = r.client.rtspRequest("SETUP", r.uri, "application/x-apple-binary-plist", body, r.headers)
 	if err != nil {
 		return err
-	}
-	if session, _, _ := strings.Cut(headers["session"], ";"); session != "" {
-		r.headers["Session"] = session
 	}
 	_, err = plist.Unmarshal(body, response)
 	return err

@@ -169,12 +169,9 @@ func (p *urlPlayback) setupStreams(body map[string]any, response any) error {
 	if err != nil {
 		return err
 	}
-	data, headers, err := p.client.rtspRequest("SETUP", p.uri, "application/x-apple-binary-plist", data, p.headers)
+	data, _, err = p.client.rtspRequest("SETUP", p.uri, "application/x-apple-binary-plist", data, p.headers)
 	if err != nil {
 		return err
-	}
-	if session, _, _ := strings.Cut(headers["session"], ";"); session != "" {
-		p.headers = withHeader(p.headers, "Session", session)
 	}
 	_, err = plist.Unmarshal(data, response)
 	return err

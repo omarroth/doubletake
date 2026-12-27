@@ -200,7 +200,6 @@ func OpenRAOP(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig) (*
 	if session == "" {
 		return nil, errors.New("RAOP SETUP omitted the session identifier")
 	}
-	headers["Session"] = session
 	// Once the receiver reserves media resources, release them even when the
 	// subsequent RECORD fails. Closing control also releases the session on EOF.
 	defer func() {

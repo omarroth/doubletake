@@ -305,6 +305,9 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 				return nil, err
 			}
 		}
+		if stage > 0 && req.headers["session"] != "buffer-token" {
+			return nil, fmt.Errorf("%s lost the buffered RTSP session", req.method)
+		}
 		if stage == 1 && req.method == "SETUP" {
 			conn, err := events.Accept()
 			if err != nil {
@@ -336,6 +339,7 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 		response := receiverOK(nil, "")
 		switch {
 		case stage == 0 && req.method == "SETUP":
+			response.headers = map[string]string{"Session": "buffer-token;timeout=60"}
 			if body["sourceVersion"] != airPlaySourceVersion || body["combinedGetInfoWithControlSetup"] != true {
 				return nil, errors.New("missing or incorrect buffered audio sourceVersion")
 			}

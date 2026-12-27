@@ -387,14 +387,15 @@ type AirPlayClient struct {
 	// omitted by /info. Explicit /info values always take precedence.
 	advertisement *AirPlayDevice
 
-	conn      net.Conn
-	mu        sync.Mutex
-	cseq      atomic.Int64
-	info      *ReceiverInfo
-	PairKeys  *PairKeys
-	sessionID string // X-Apple-Session-ID, set once per connection
-	PairingID string // Our pairing identifier (UUID)
-	pairType  int    // X-Apple-HKP pairing type for the current exchange
+	conn        net.Conn
+	mu          sync.Mutex
+	cseq        atomic.Int64
+	info        *ReceiverInfo
+	PairKeys    *PairKeys
+	rtspSession string // Receiver-issued Session token, guarded by mu.
+	sessionID   string // X-Apple-Session-ID, set once per connection
+	PairingID   string // Our pairing identifier (UUID)
+	pairType    int    // X-Apple-HKP pairing type for the current exchange
 	// pairingProtocol records the wire protocol that actually completed on this
 	// connection. It starts unset because feature flags choose only which
 	// protocol to probe first; a receiver may advertise HAP while implementing
@@ -575,6 +576,7 @@ func (c *AirPlayClient) Connect(ctx context.Context) error {
 		return fmt.Errorf("dial %s: %w", addr, err)
 	}
 	c.conn = conn
+	c.rtspSession = ""
 	return nil
 }
 
@@ -1092,7 +1094,37 @@ func (c *AirPlayClient) httpRequestWithHeadersTimeout(method, path, contentType 
 		respBody, respHeaders, err = c.httpRequestOnce(method, path, contentType, body, timeout, retry...)
 		c.logIfAuthRejected(method, path, err)
 	}
+	// One control connection owns one media session. Only an accepted SETUP
+	// can issue or replace its token. Stream SETUP often omits the header.
+	if err == nil {
+		switch method {
+		case "SETUP":
+			id, _, _ := strings.Cut(respHeaders["session"], ";")
+			if id = strings.TrimSpace(id); id != "" {
+				c.rtspSession = id
+			}
+		case "TEARDOWN":
+			c.rtspSession = ""
+		}
+	}
 	return respBody, respHeaders, err
+}
+
+// Called with mu held, including during bounded failed-SETUP cleanup.
+// The receiver token takes precedence over the mirror RECORD UUID fallback.
+// X-Apple-Session-ID is a separate, application-level header.
+func (c *AirPlayClient) writeSessionHeaders(buf *bytes.Buffer, extraHeaders ...map[string]string) {
+	if c.rtspSession != "" {
+		fmt.Fprintf(buf, "Session: %s\r\n", c.rtspSession)
+	}
+	for _, headers := range extraHeaders {
+		for key, value := range headers {
+			if c.rtspSession != "" && strings.EqualFold(key, "Session") {
+				continue
+			}
+			fmt.Fprintf(buf, "%s: %s\r\n", key, value)
+		}
+	}
 }
 
 func (c *AirPlayClient) httpRequestOnce(method, path, contentType string, body []byte, timeout time.Duration, extraHeaders ...map[string]string) ([]byte, map[string]string, error) {
@@ -1102,11 +1134,7 @@ func (c *AirPlayClient) httpRequestOnce(method, path, contentType string, body [
 	fmt.Fprintf(&buf, "%s %s RTSP/1.0\r\n", method, path)
 	fmt.Fprintf(&buf, "CSeq: %d\r\n", seq)
 	fmt.Fprintf(&buf, "User-Agent: %s\r\n", airPlayUserAgent)
-	for _, hdrs := range extraHeaders {
-		for k, v := range hdrs {
-			fmt.Fprintf(&buf, "%s: %s\r\n", k, v)
-		}
-	}
+	c.writeSessionHeaders(&buf, extraHeaders...)
 	if contentType != "" && len(body) > 0 {
 		fmt.Fprintf(&buf, "Content-Type: %s\r\n", contentType)
 	}
@@ -1168,70 +1196,10 @@ func (c *AirPlayClient) rawRequest(method, path, contentType string, body []byte
 	return resp, nil
 }
 
-// rtspRequest sends an RTSP/1.0 request (used after pairing for mirror setup).
+// Use the same RTSP framing, session state and Digest retry path as
+// time-bounded control requests.
 func (c *AirPlayClient) rtspRequest(method, uri, contentType string, body []byte, extraHeaders map[string]string) ([]byte, map[string]string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if authHdr, ok := c.preemptiveAuthHeader(method, uri); ok {
-		dbg("[RTSP] authenticating %s %s up front from the cached challenge", method, uri)
-		extraHeaders = withHeader(extraHeaders, "Authorization", authHdr)
-	}
-
-	respBody, respHeaders, err := c.rtspRequestOnce(method, uri, contentType, body, extraHeaders)
-	var authHdr string
-	var retry bool
-	authHdr, retry, err = c.digestRetryHeader(method, uri, respHeaders, err)
-	if retry {
-		dbg("[RTSP] 401 digest challenge on %s %s, retrying with credentials", method, uri)
-		respBody, respHeaders, err = c.rtspRequestOnce(method, uri, contentType, body, withHeader(extraHeaders, "Authorization", authHdr))
-		c.logIfAuthRejected(method, uri, err)
-	}
-	return respBody, respHeaders, err
-}
-
-func (c *AirPlayClient) rtspRequestOnce(method, uri, contentType string, body []byte, extraHeaders map[string]string) ([]byte, map[string]string, error) {
-	seq := c.cseq.Add(1)
-
-	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "%s %s RTSP/1.0\r\n", method, uri)
-	fmt.Fprintf(&buf, "CSeq: %d\r\n", seq)
-	fmt.Fprintf(&buf, "User-Agent: %s\r\n", airPlayUserAgent)
-	// Do not send X-Apple-Session-ID here. Legacy CSeq/RAOP handlers can reject
-	// the combination, and the session is already identified by the TCP connection.
-	for k, v := range extraHeaders {
-		fmt.Fprintf(&buf, "%s: %s\r\n", k, v)
-	}
-	if contentType != "" && len(body) > 0 {
-		fmt.Fprintf(&buf, "Content-Type: %s\r\n", contentType)
-	}
-	fmt.Fprintf(&buf, "Content-Length: %d\r\n", len(body))
-	buf.WriteString("\r\n")
-	buf.Write(body)
-
-	data := buf.Bytes()
-	dbg("[RTSP] -> %s %s (body=%d bytes, encrypted=%v, cseq=%d)", method, uri, len(body), c.encrypted, seq)
-	if c.encrypted {
-		plainLen := len(data)
-		data = c.encrypt(data)
-		dbg("[RTSP] encrypted %d plaintext -> %d ciphertext bytes", plainLen, len(data))
-	}
-
-	if _, err := c.conn.Write(data); err != nil {
-		return nil, nil, markIncompleteResponse(fmt.Errorf("write request: %w", err))
-	}
-	dbg("[RTSP] wrote %d bytes to socket, waiting for response...", len(data))
-
-	respBody, respHeaders, err := c.readHTTPResponse()
-	if err != nil {
-		// Return the headers even on failure: a 401 carries its
-		// WWW-Authenticate challenge there, and dropping them makes an
-		// answerable challenge look like an unanswerable one.
-		return nil, respHeaders, err
-	}
-
-	dbg("[RTSP] <- response body %d bytes", len(respBody))
-	return respBody, respHeaders, nil
+	return c.httpRequestWithHeadersTimeout(method, uri, contentType, body, 0, extraHeaders)
 }
 
 func (c *AirPlayClient) readHTTPResponse() ([]byte, map[string]string, error) {
