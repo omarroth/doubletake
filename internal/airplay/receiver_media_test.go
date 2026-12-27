@@ -565,3 +565,14 @@ func waitForReceiverMediaStats(t *testing.T, session *receiverMediaSession, read
 		time.Sleep(time.Millisecond)
 	}
 }
+
+func TestReceiverNTPBurst(t *testing.T) {
+	var burst receiverNTPBurst
+	burst.observe(0, 12, 12, 12)
+	burst.observe(100, 106, 126, 122) // offset 5, two units in transit
+	burst.observe(200, 206, 206, 220) // delayed reply
+	burst.observe(300, 307, 306, 303) // invalid processing interval
+	if !burst.valid || burst.offset != 5 || burst.delay != 2 {
+		t.Fatalf("NTP sample = %+v", burst)
+	}
+}

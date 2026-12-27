@@ -841,6 +841,23 @@ func (s *receiverMediaSession) respondLegacyTiming() {
 	}
 }
 
+// Choose the lowest-delay sample in each NTP burst. Asymmetric scheduling
+// delays bias the offset by up to half the round trip.
+type receiverNTPBurst struct {
+	valid         bool
+	delay, offset time.Duration
+}
+
+func (b *receiverNTPBurst) observe(t1, t2, t3, t4 time.Duration) {
+	delay := (t4 - t1) - (t3 - t2)
+	if t3 < t2 || delay < 0 || b.valid && delay >= b.delay {
+		return
+	}
+	b.valid = true
+	b.delay = delay
+	b.offset = ((t2 - t1) + (t3 - t4)) / 2
+}
+
 // ProbeLegacyTiming sends count AirPlay 32-byte NTP probes from TimingPort to
 // the timing port advertised by a legacy sender, validating each reply before
 // proceeding to the next probe.
@@ -867,6 +884,7 @@ func (s *receiverMediaSession) ProbeLegacyTiming(ctx context.Context, sender *ne
 		}
 	}()
 
+	var burst receiverNTPBurst
 	for sequence := 1; sequence <= count; sequence++ {
 		if err := contextError(ctx, s.ctx); err != nil {
 			return err
@@ -875,8 +893,6 @@ func (s *receiverMediaSession) ProbeLegacyTiming(ctx context.Context, sender *ne
 		request := make([]byte, 32)
 		request[0], request[1] = 0x80, 0xd2
 		binary.BigEndian.PutUint16(request[2:4], uint16(sequence))
-		transmit := ntpBootTimestamp()
-		binary.BigEndian.PutUint64(request[24:32], transmit)
 
 		deadline := time.Now().Add(receiverTimingReplyTimeout)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
@@ -885,6 +901,8 @@ func (s *receiverMediaSession) ProbeLegacyTiming(ctx context.Context, sender *ne
 		if err := s.timingConn.SetDeadline(deadline); err != nil {
 			return fmt.Errorf("set legacy timing deadline: %w", err)
 		}
+		transmit := ntpBootTimestamp()
+		binary.BigEndian.PutUint64(request[24:32], transmit)
 		if _, err := s.timingConn.WriteToUDP(request, sender); err != nil {
 			if contextErr := contextError(ctx, s.ctx); contextErr != nil {
 				return contextErr
@@ -895,6 +913,7 @@ func (s *receiverMediaSession) ProbeLegacyTiming(ctx context.Context, sender *ne
 
 		var reply [32]byte
 		n, from, err := s.timingConn.ReadFromUDP(reply[:])
+		t4 := bootRelativeNow()
 		if err != nil {
 			if contextErr := contextError(ctx, s.ctx); contextErr != nil {
 				return contextErr
@@ -914,12 +933,14 @@ func (s *receiverMediaSession) ProbeLegacyTiming(ctx context.Context, sender *ne
 			return fmt.Errorf("legacy timing reply %d reference is 0x%016x, want 0x%016x", sequence, reference, transmit)
 		}
 		if s.playback != nil && s.playback.cfg.Timing != timingProtocolPTP {
-			// Four-timestamp NTP offset, independent of packet receive jitter.
+			// Subtract the NTP epoch before converting to durations.
 			t1 := receiverCompactDuration(transmit - (uint64(secondsFrom1900To1970) << 32))
 			t2 := receiverCompactDuration(binary.BigEndian.Uint64(reply[16:24]) - (uint64(secondsFrom1900To1970) << 32))
 			t3 := receiverCompactDuration(binary.BigEndian.Uint64(reply[24:32]) - (uint64(secondsFrom1900To1970) << 32))
-			t4 := bootRelativeNow()
-			s.playback.ntpOffset.Store(int64(((t2 - t1) + (t3 - t4)) / 2))
+			burst.observe(t1, t2, t3, t4)
+			if burst.valid {
+				s.playback.ntpOffset.Store(int64(burst.offset))
+			}
 		}
 		s.counters.timingReplies.Add(1)
 	}
