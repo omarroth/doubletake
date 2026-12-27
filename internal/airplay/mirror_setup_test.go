@@ -1535,6 +1535,10 @@ func testSetupMirrorAudioSessionNegotiation(t *testing.T, test audioSessionCase)
 				}
 				streams, _ := setup["streams"].([]interface{})
 				if len(streams) == 0 {
+					if req.headers["user-agent"] != "AirPlay/1015.8.1" || setup["sourceVersion"] != "1015.8.1" {
+						serverErr <- fmt.Errorf("unexpected sender versions: User-Agent=%q sourceVersion=%v", req.headers["user-agent"], setup["sourceVersion"])
+						return
+					}
 					controlSetups++
 					if controlSetups > 1 {
 						serverErr <- fmt.Errorf("received %d control SETUP attempts, want one", controlSetups)

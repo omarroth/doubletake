@@ -308,6 +308,9 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 		response := receiverOK(nil, "")
 		switch {
 		case stage == 0 && req.method == "SETUP":
+			if body["sourceVersion"] != airPlaySourceVersion {
+				return nil, errors.New("missing or incorrect buffered audio sourceVersion")
+			}
 			peer, _ := body["timingPeerInfo"].(map[string]any)
 			clockID = plistUint64(peer["ClockID"])
 			if body["asyncPTPClockConfig"] != true || body["timingProtocol"] != "PTP" || clockID == 0 || body["streams"] != nil {

@@ -31,8 +31,6 @@ const (
 	timingProtocolPTP          = "PTP"
 	sessionInfoFallbackTimeout = 3 * time.Second
 
-	airPlaySourceVersion = "980.71.1"
-
 	failedMirrorSetupTeardownTimeout = 2 * time.Second
 	asyncPTPClockWaitTimeout         = 2 * time.Second
 	receiverVolumeRequestTimeout     = 3 * time.Second

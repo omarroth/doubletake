@@ -180,7 +180,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	uri := fmt.Sprintf("rtsp://%s/%d", net.JoinHostPort(local.IP.String(), fmt.Sprint(local.Port)), sessionID)
 	request := map[string]any{
 		"deviceID": uuidToMAC(client.PairingID), "sessionUUID": sessionUUID,
-		"timingProtocol": timingProtocol,
+		"timingProtocol": timingProtocol, "sourceVersion": airPlaySourceVersion,
 	}
 	var localPeers []map[string]any
 	if clock == nil {

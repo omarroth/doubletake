@@ -23,9 +23,12 @@ import (
 	"howett.net/plist"
 )
 
-// AirPlay's RTSP User-Agent version is independent of the sourceVersion field
-// in the binary SETUP plist. Keep the captured Apple sender value in one place.
-const airPlayUserAgent = "AirPlay/935.7.1"
+// AirPlaySender on macOS 27.3.1 (26C91) uses the short form of
+// 1015.8.1.5.3 for both control SETUP and the RTSP User-Agent.
+const (
+	airPlaySourceVersion = "1015.8.1"
+	airPlayUserAgent     = "AirPlay/" + airPlaySourceVersion
+)
 
 // ReceiverInfo contains the capabilities returned by GET /info.
 type ReceiverInfo struct {
