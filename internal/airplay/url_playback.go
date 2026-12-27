@@ -349,6 +349,9 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 		if _, err := plist.Unmarshal(request.body, &command); err != nil {
 			return err
 		}
+		if command["type"] == nil && command["category"] == "video" {
+			command["type"] = "playbackState"
+		}
 	} else {
 		var err error
 		command, err = decodePlaybackEvent(request)
@@ -442,13 +445,22 @@ func (events *urlPlaybackEvents) finish(err error) {
 }
 
 func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
-	var end <-chan error
+	events := urlPlaybackEvents{sessionID: p.uuid, itemID: p.uuid, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
 	if p.event != nil {
-		events := urlPlaybackEvents{sessionID: p.uuid, itemID: p.uuid, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
-		end = events.end
 		go func() { _ = serveEventRequests(ctx, p.event, events.receive) }()
 		if err := p.record(); err != nil {
 			return fmt.Errorf("URL playback RECORD: %w", err)
+		}
+	} else if !p.client.encrypted {
+		stream, err := openPlaybackReverse(ctx, p.client.conn.RemoteAddr().String(), p.uuid)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			dbg("[PLAYBACK] reverse events unavailable, polling: %v", err)
+		} else {
+			defer stream.Close()
+			go events.serveReverse(stream)
 		}
 	}
 	p.headers = withHeader(p.headers, "X-Apple-Session-ID", p.uuid)
@@ -477,7 +489,7 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case result := <-end:
+		case result := <-events.end:
 			return result
 		case control, ok := <-p.controls:
 			if !ok {

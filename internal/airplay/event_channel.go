@@ -196,13 +196,13 @@ type eventRequest struct {
 	body        []byte
 }
 
-func readEventRequest(reader *bufio.Reader) (eventRequest, error) {
+func readEventRequest(reader *bufio.Reader, protocol string) (eventRequest, error) {
 	requestLine, used, err := readEventLine(reader, eventHeaderSizeLimit)
 	if err != nil {
 		return eventRequest{}, err
 	}
 	parts := strings.Fields(requestLine)
-	if len(parts) != 3 || parts[2] != "RTSP/1.0" {
+	if len(parts) != 3 || parts[2] != protocol {
 		return eventRequest{}, fmt.Errorf("invalid event request line %q", requestLine)
 	}
 
@@ -247,7 +247,7 @@ func readEventRequest(reader *bufio.Reader) (eventRequest, error) {
 			request.contentType = value
 		}
 	}
-	if !hasCSeq {
+	if protocol == "RTSP/1.0" && !hasCSeq {
 		return eventRequest{}, fmt.Errorf("event request omitted CSeq")
 	}
 
@@ -566,7 +566,7 @@ func serveEventRequests(ctx context.Context, channel *eventChannel, handle func(
 
 	reader := bufio.NewReaderSize(channel, 4096)
 	for {
-		request, err := readEventRequest(reader)
+		request, err := readEventRequest(reader, "RTSP/1.0")
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) || errors.Is(err, io.EOF) {
 				return nil
