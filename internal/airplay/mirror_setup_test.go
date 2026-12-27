@@ -912,7 +912,7 @@ func TestFailedMirrorSetupTeardownIsBoundedAndClosesOnTimeout(t *testing.T) {
 	}()
 
 	started := time.Now()
-	err := client.teardownFailedMirrorSetup("rtsp://receiver/session", 100*time.Millisecond)
+	err := client.teardownMirrorSession("rtsp://receiver/session", 100*time.Millisecond)
 	var netErr net.Error
 	if !errors.As(err, &netErr) || !netErr.Timeout() {
 		t.Fatalf("cleanup error = %v, want timeout", err)
@@ -954,7 +954,7 @@ func TestFailedMirrorSetupTeardownClosesOnRejectedCleanup(t *testing.T) {
 		serverErr <- nil
 	}()
 
-	err := client.teardownFailedMirrorSetup("rtsp://receiver/session", time.Second)
+	err := client.teardownMirrorSession("rtsp://receiver/session", time.Second)
 	if !errors.Is(err, ErrCredentialsRequired) {
 		t.Fatalf("cleanup error = %v, want ErrCredentialsRequired", err)
 	}
@@ -2059,5 +2059,63 @@ func rtspStatusText(status int) string {
 		return "Method Not Valid in This State"
 	default:
 		return "Status"
+	}
+}
+
+func TestMirrorFeedbackSessionLifecycle(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		response string
+	}{
+		{"missing session", "RTSP/1.0 454 Session Not Found\r\nContent-Length: 0\r\n\r\n"},
+		{"truncated", "RTSP/1.0 200 OK\r\nContent-Length: 4\r\n\r\nx"},
+		{"unsupported", "RTSP/1.0 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, receiver := net.Pipe()
+			defer client.Close()
+			defer receiver.Close()
+			_ = receiver.SetDeadline(time.Now().Add(2 * time.Second))
+			session := &MirrorSession{client: &AirPlayClient{conn: client, rtspSession: "active"}, streamDone: make(chan struct{})}
+			done := make(chan error, 1)
+			go func() {
+				if tc.name == "unsupported" {
+					done <- session.sendFeedback()
+					return
+				}
+				session.feedbackLoop(context.Background())
+				done <- session.streamFailure()
+			}()
+			req, err := readRTSPTestRequest(bufio.NewReader(receiver))
+			if err != nil || req.method != "POST" || req.uri != "/feedback" || req.headers["session"] != "active" {
+				t.Fatalf("feedback request = %+v, %v", req, err)
+			}
+			if _, err := io.WriteString(receiver, tc.response); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "truncated" {
+				receiver.Close()
+			}
+			select {
+			case err := <-done:
+				switch tc.name {
+				case "unsupported":
+					if err != nil || session.streamFailure() != nil {
+						t.Fatalf("optional feedback refusal stopped playback: %v", err)
+					}
+				case "truncated":
+					if !hasIncompleteResponse(err) {
+						t.Fatalf("expected incomplete feedback, got %v", err)
+					}
+				default:
+					var status *HTTPStatusError
+					if !errors.As(err, &status) || status.StatusCode != 454 {
+						t.Fatalf("lost session status: %v", err)
+					}
+				}
+			case <-time.After(time.Second):
+				t.Fatal("feedback did not report session failure promptly")
+			}
+		})
 	}
 }

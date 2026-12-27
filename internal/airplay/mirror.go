@@ -31,9 +31,9 @@ const (
 	timingProtocolPTP          = "PTP"
 	sessionInfoFallbackTimeout = 3 * time.Second
 
-	failedMirrorSetupTeardownTimeout = 2 * time.Second
-	asyncPTPClockWaitTimeout         = 2 * time.Second
-	receiverVolumeRequestTimeout     = 3 * time.Second
+	mirrorTeardownTimeout        = 2 * time.Second
+	asyncPTPClockWaitTimeout     = 2 * time.Second
+	receiverVolumeRequestTimeout = 3 * time.Second
 
 	airPlayDefaultVolumeDB = -20.0
 	airPlayQuietVolumeDB   = -27.0
@@ -553,12 +553,12 @@ func (c *AirPlayClient) requestSetup(uri, phase string, request map[string]inter
 	return response, headers, receivedAt, true, true, nil
 }
 
-// teardownFailedMirrorSetup releases receiver state created by the first
+// teardownMirrorSession releases receiver state created by the first
 // accepted SETUP. It has its own short deadline because cleanup must not turn a
-// local startup error into another 30-second wait. Any failed cleanup closes
+// session shutdown into another 30-second wait. Any failed cleanup closes
 // the control connection: an incomplete response may arrive late, while a
 // complete rejection leaves the receiver session's state uncertain.
-func (c *AirPlayClient) teardownFailedMirrorSetup(uri string, timeout time.Duration) error {
+func (c *AirPlayClient) teardownMirrorSession(uri string, timeout time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -572,12 +572,12 @@ func (c *AirPlayClient) teardownFailedMirrorSetup(uri string, timeout time.Durat
 		extraHeaders = map[string]string{"Authorization": authHeader}
 	}
 
-	responseHeaders, responseConsumed, err := c.failedSetupTeardownOnce(uri, extraHeaders, deadline)
+	responseHeaders, responseConsumed, err := c.mirrorTeardownOnce(uri, extraHeaders, deadline)
 	if responseConsumed {
 		authHeader, retry, authErr := c.digestRetryHeader("TEARDOWN", uri, responseHeaders, err)
 		err = authErr
 		if retry {
-			_, responseConsumed, err = c.failedSetupTeardownOnce(uri, withHeader(extraHeaders, "Authorization", authHeader), deadline)
+			_, responseConsumed, err = c.mirrorTeardownOnce(uri, withHeader(extraHeaders, "Authorization", authHeader), deadline)
 			c.logIfAuthRejected("TEARDOWN", uri, err)
 		}
 	}
@@ -590,10 +590,10 @@ func (c *AirPlayClient) teardownFailedMirrorSetup(uri string, timeout time.Durat
 	return err
 }
 
-// failedSetupTeardownOnce is the bounded counterpart of httpRequestOnce for
+// mirrorTeardownOnce is the bounded counterpart of httpRequestOnce for
 // the single cleanup request above. The absolute deadline is shared by a
 // possible Digest retry.
-func (c *AirPlayClient) failedSetupTeardownOnce(uri string, extraHeaders map[string]string, deadline time.Time) (map[string]string, bool, error) {
+func (c *AirPlayClient) mirrorTeardownOnce(uri string, extraHeaders map[string]string, deadline time.Time) (map[string]string, bool, error) {
 	seq := c.cseq.Add(1)
 	var request bytes.Buffer
 	fmt.Fprintf(&request, "TEARDOWN %s RTSP/1.0\r\n", uri)
@@ -729,7 +729,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		if !controlConnectionUsable {
 			c.closeUnsafeMirrorControlConnection()
 		} else if acceptedSessionURI != "" {
-			if err := c.teardownFailedMirrorSetup(acceptedSessionURI, failedMirrorSetupTeardownTimeout); err != nil {
+			if err := c.teardownMirrorSession(acceptedSessionURI, mirrorTeardownTimeout); err != nil {
 				dbg("[TEARDOWN] failed setup cleanup for %s: %v", acceptedSessionURI, err)
 			} else {
 				dbg("[TEARDOWN] released failed setup for %s", acceptedSessionURI)
@@ -2468,28 +2468,51 @@ func (s *MirrorSession) dataHeartbeatLoop(ctx context.Context) {
 	}
 }
 
-// feedbackLoop sends AirPlay's periodic POST /feedback request every two
-// seconds. The first request is immediate, matching Apple sender captures and
-// keeping the session alive while interactive capture permission is pending.
+// Send feedback immediately, even while capture is waiting for permission.
+// A receiver may decline this optional endpoint while continuing playback.
 func (s *MirrorSession) feedbackLoop(ctx context.Context) {
-	// Start immediately after SETUP. Wayland's permission UI can delay the first
-	// captured frame for several seconds, but the receiver's feedback timeout is
-	// already running by then.
-	sendFeedback := func() {
-		body, headers, err := s.client.rtspRequest("POST", "/feedback", "", nil, nil)
-		receivedAt := time.Now()
-		if err != nil {
-			dbg("[FEEDBACK] error: %v", err)
-			return
-		}
-		if s.mediaClock != nil {
-			if err := s.mediaClock.reanchor(headers, receivedAt); err != nil {
-				dbg("[PTP] feedback clock update ignored: %v", err)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		if err := s.sendFeedback(); err != nil {
+			if ctx.Err() == nil {
+				s.failStream(fmt.Errorf("mirror control feedback: %w", err))
 			}
-		}
-		if len(body) == 0 {
 			return
 		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.streamDone:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *MirrorSession) sendFeedback() error {
+	body, headers, err := s.client.httpRequestWithHeadersTimeout("POST", "/feedback", "", nil, 5*time.Second)
+	receivedAt := time.Now()
+	if err != nil {
+		// A truncated reply loses framing on the shared RTSP connection.
+		// A complete 454 explicitly says the receiver discarded the session.
+		if hasIncompleteResponse(err) {
+			s.client.closeUnsafeMirrorControlConnection()
+			return err
+		}
+		var status *HTTPStatusError
+		if errors.As(err, &status) && status.StatusCode == 454 {
+			return err
+		}
+		dbg("[FEEDBACK] error: %v", err)
+		return nil
+	}
+	if s.mediaClock != nil {
+		if err := s.mediaClock.reanchor(headers, receivedAt); err != nil {
+			dbg("[PTP] feedback clock update ignored: %v", err)
+		}
+	}
+	if len(body) > 0 {
 		var fbResp map[string]interface{}
 		if _, err := plist.Unmarshal(body, &fbResp); err == nil {
 			dbg("[FEEDBACK] response: %+v", fbResp)
@@ -2497,23 +2520,7 @@ func (s *MirrorSession) feedbackLoop(ctx context.Context) {
 			dbg("[FEEDBACK] response (%d bytes): %02x", len(body), body)
 		}
 	}
-
-	// Send immediate first feedback — iPhone does this within ~1s of streaming.
-	sendFeedback()
-
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			// /feedback is a connection-scoped AirPlay endpoint, not a media-session
-			// URI underneath the session UUID.
-			sendFeedback()
-		}
-	}
+	return nil
 }
 
 func (s *MirrorSession) startWorker(worker func()) {
@@ -2533,7 +2540,7 @@ func (s *MirrorSession) Close() error {
 
 		// Send TEARDOWN to cleanly end the RTSP session on the receiver.
 		if s.sessionURI != "" && s.client != nil {
-			_, _, err := s.client.rtspRequest("TEARDOWN", s.sessionURI, "", nil, nil)
+			err := s.client.teardownMirrorSession(s.sessionURI, mirrorTeardownTimeout)
 			if err != nil {
 				dbg("[TEARDOWN] error: %v", err)
 			} else {
