@@ -132,6 +132,7 @@ type ReceiverStats struct {
 	ParameterRequests   uint64
 	FeedbackRequests    uint64
 	TeardownRequests    uint64
+	StreamTeardowns     uint64
 	EventConnections    uint64
 	VideoConnections    uint64
 	VideoPackets        uint64
@@ -164,6 +165,7 @@ type receiverAtomicStats struct {
 	parameterRequests   atomic.Uint64
 	feedbackRequests    atomic.Uint64
 	teardownRequests    atomic.Uint64
+	streamTeardowns     atomic.Uint64
 }
 
 type receiverProfileSpec struct {
@@ -946,6 +948,16 @@ func (c *receiverConnection) dispatch(request receiverRequest) (receiverResponse
 		}
 		return receiverResponse{status: 200, contentType: "application/x-apple-binary-plist", body: body, headers: s.profileClockHeaders()}, nil
 	case request.method == "TEARDOWN":
+		if receiverTeardownNamesStreams(request.body) {
+			// A stream-scoped TEARDOWN stops media and keeps the session, which
+			// then ends with a session TEARDOWN or with its control connection.
+			s.stats.streamTeardowns.Add(1)
+			if c.sessionState == receiverSessionInitial || c.sessionState == receiverSessionTornDown {
+				return c.invalidSessionState(request.method), nil
+			}
+			c.closeMedia()
+			return receiverOK(nil, ""), nil
+		}
 		s.stats.teardownRequests.Add(1)
 		if c.sessionState == receiverSessionInitial || c.sessionState == receiverSessionTornDown {
 			return c.invalidSessionState(request.method), nil
@@ -956,6 +968,18 @@ func (c *receiverConnection) dispatch(request receiverRequest) (receiverResponse
 	default:
 		return receiverResponse{status: 404}, nil
 	}
+}
+
+func receiverTeardownNamesStreams(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var teardown map[string]any
+	if _, err := plist.Unmarshal(body, &teardown); err != nil {
+		return false
+	}
+	streams, ok := teardown["streams"].([]any)
+	return ok && len(streams) > 0
 }
 
 func (c *receiverConnection) validatePairSetupRequest(request receiverRequest) error {
@@ -1824,6 +1848,7 @@ func (s *ReceiverServer) Stats() ReceiverStats {
 		ParameterRequests:   s.stats.parameterRequests.Load(),
 		FeedbackRequests:    s.stats.feedbackRequests.Load(),
 		TeardownRequests:    s.stats.teardownRequests.Load(),
+		StreamTeardowns:     s.stats.streamTeardowns.Load(),
 	}
 	s.mediaMu.Lock()
 	media := s.mediaTotals

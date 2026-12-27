@@ -139,6 +139,7 @@ func main() {
 	noAudio := flag.Bool("no-audio", false, "Disable audio streaming")
 	noVideo := flag.Bool("no-video", false, "Stream audio only to a receiver with a supported audio endpoint")
 	portRange := flag.String("port-range", "", "Local UDP port range for receiver timing/audio (e.g. \"60000-60010\"); empty = OS ephemeral. Needs at least 3 ports.")
+	teardown := flag.String("teardown", "session", "How a mirroring session ends: session (TEARDOWN of the whole session) or stream (TEARDOWN of the screen stream only, for receivers that restart on the former)")
 	debug := flag.Bool("debug", false, "Enable verbose debug logging")
 	daemonize := flag.Bool("daemonize", false, "Run as background daemon with Unix socket control interface")
 	socketPath := flag.String("socket", daemon.DefaultSocketPath(), "Unix socket path for daemon control interface")
@@ -152,6 +153,9 @@ func main() {
 	}
 	if *noVideo && *noAudio {
 		log.Fatal("-no-video and -no-audio cannot be used together")
+	}
+	if *teardown != "session" && *teardown != "stream" {
+		log.Fatalf("invalid -teardown %q: use session or stream", *teardown)
 	}
 	if *videoSource != "" {
 		if !airplay.HasInProcessGStreamer() {
@@ -237,6 +241,7 @@ func main() {
 			NoVideo:      *noVideo,
 			AudioSource:  airplay.AudioSource(*audioSource),
 			ShowCursor:   !*noCursor,
+			TeardownMode: *teardown,
 			Code:         credential,
 		})
 		return
@@ -333,13 +338,19 @@ func main() {
 		fmt.Printf("selected: %s (%s)\n", advertisement.Name, net.JoinHostPort(advertisement.IP, strconv.Itoa(advertisement.Port)))
 	}
 	newClient := func() *airplay.AirPlayClient {
+		var client *airplay.AirPlayClient
 		if advertisement != nil {
 			device := *advertisement
 			device.IP = addr
 			device.Port = *port
-			return airplay.NewAirPlayClientForDevice(device)
+			client = airplay.NewAirPlayClientForDevice(device)
+		} else {
+			client = airplay.NewAirPlayClient(addr, *port)
 		}
-		return airplay.NewAirPlayClient(addr, *port)
+		if *teardown == "stream" {
+			client.UseStreamTeardown()
+		}
+		return client
 	}
 	client := newClient()
 	client.SetPassword(credential)

@@ -760,7 +760,9 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		}
 		// Once SETUP has created receiver state, release it before closing the
 		// local media transports.
-		if !controlConnectionUsable {
+		if !controlConnectionUsable || (c.streamTeardown && acceptedSessionURI != "") {
+			// With UseStreamTeardown the receiver releases the partial session
+			// when its control connection closes.
 			c.closeUnsafeMirrorControlConnection()
 		} else if acceptedSessionURI != "" {
 			if err := c.teardownFailedMirrorSetup(acceptedSessionURI, failedMirrorSetupTeardownTimeout); err != nil {
@@ -2502,9 +2504,15 @@ func (s *MirrorSession) Close() error {
 		}
 		s.workers.Wait()
 
-		// Send TEARDOWN to cleanly end the RTSP session on the receiver.
+		// Send TEARDOWN to cleanly end the RTSP session on the receiver. With
+		// UseStreamTeardown it names only the screen stream; the session itself
+		// ends when the control connection closes.
 		if s.sessionURI != "" && s.client != nil {
-			_, _, err := s.client.rtspRequest("TEARDOWN", s.sessionURI, "", nil, nil)
+			contentType, body := "", []byte(nil)
+			if s.client.streamTeardown {
+				contentType, body = "application/x-apple-binary-plist", screenStreamTeardownBody()
+			}
+			_, _, err := s.client.rtspRequest("TEARDOWN", s.sessionURI, contentType, body, nil)
 			if err != nil {
 				dbg("[TEARDOWN] error: %v", err)
 			} else {
@@ -2528,6 +2536,18 @@ func (s *MirrorSession) Close() error {
 		}
 	})
 	return s.closeErr
+}
+
+// screenStreamTeardownBody is the TEARDOWN body which ends the screen stream
+// (type 110) and leaves the rest of the session to the control connection.
+func screenStreamTeardownBody() []byte {
+	body, err := plist.Marshal(map[string]interface{}{
+		"streams": []interface{}{map[string]interface{}{"type": int64(110)}},
+	}, plist.BinaryFormat)
+	if err != nil {
+		panic(err) // a constant dictionary of supported plist types
+	}
+	return body
 }
 
 // plistInt extracts an integer from a plist value (uint64, int64, or float64).

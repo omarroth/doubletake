@@ -134,6 +134,7 @@ type Config struct {
 	NoVideo      bool
 	AudioSource  airplay.AudioSource
 	ShowCursor   bool
+	TeardownMode string // "stream" ends mirroring sessions with a stream-only TEARDOWN (-teardown stream)
 	Code         string // default pairing/Digest credential; request Pin overrides it
 }
 
@@ -1108,6 +1109,9 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 		d.mu.Unlock()
 		if next == nil {
 			next = airplay.NewAirPlayClient(target, port)
+		}
+		if d.cfg.TeardownMode == "stream" {
+			next.UseStreamTeardown()
 		}
 		next.SetPassword(credential)
 		if err := next.Connect(ctx); err != nil {

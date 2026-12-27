@@ -375,6 +375,7 @@ type AirPlayClient struct {
 	// A transient HAP identity is scoped to its original control connection.
 	pairedTransient bool
 	ntpFallback     bool // live PTP negotiation failed on this client
+	streamTeardown  bool // UseStreamTeardown: never send the session-wide TEARDOWN
 
 	// Encryption state after pair-verify
 	encrypted     bool
@@ -413,6 +414,14 @@ func NewAirPlayClient(host string, port int) *AirPlayClient {
 		PairingID: generateUUID(),
 		pairType:  pairingTypeScreenCapture,
 	}
+}
+
+// UseStreamTeardown makes mirroring sessions end with a TEARDOWN that names
+// only the screen stream, and abandons a failed SETUP by closing the control
+// connection. Some receivers restart their AirPlay service when they get the
+// session-wide TEARDOWN, and stay unreachable for up to a minute afterwards.
+func (c *AirPlayClient) UseStreamTeardown() {
+	c.streamTeardown = true
 }
 
 // NewAirPlayClientForDevice creates a client seeded with the complete mDNS

@@ -66,6 +66,14 @@ simultaneous receiver. See
 .B FIREWALL
 below.
 .TP
+.B \-teardown \fIMODE\fR
+How a mirroring session ends: \fBsession\fR (default) sends TEARDOWN for the
+whole session; \fBstream\fR sends TEARDOWN for the screen stream only and
+lets the session end with its control connection. Use \fBstream\fR with
+receivers that restart their AirPlay service on a session TEARDOWN and then
+refuse or ignore connections for a while, such as some TVs running
+AirTunes 377.40.x. It also lets the automatic NTP fallback succeed on them.
+.TP
 .B \-pair
 Force new pairing even if credentials exist
 .IP

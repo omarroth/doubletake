@@ -174,6 +174,47 @@ func TestReceiverServerFallsBackWhenPTPClockIdentityIsMissing(t *testing.T) {
 	}
 }
 
+func TestReceiverServerStreamTeardownNeverSendsSessionTeardown(t *testing.T) {
+	server, client, ctx := newReceiverServerTestPair(t, ReceiverConfig{
+		Profile:              ReceiverProfileLG,
+		Auth:                 ReceiverAuthNone,
+		Model:                "UnrelatedModel",
+		Manufacturer:         "Independent Vendor",
+		OmitPTPClockIdentity: true,
+		AcceptNTPFallback:    true,
+	})
+	if err := client.Pair(ctx, ""); err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	client.UseStreamTeardown()
+
+	// The failed PTP attempt is abandoned by closing its control connection.
+	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true})
+	if err != nil {
+		t.Fatalf("setup mirror: %v", err)
+	}
+	if session.timingProtocol != timingProtocolNTP {
+		t.Fatalf("session timing protocol = %q, want NTP fallback", session.timingProtocol)
+	}
+	if stats := server.Stats(); stats.TeardownRequests != 0 || stats.StreamTeardowns != 0 {
+		t.Fatalf("TEARDOWN requests after fallback = %d session, %d stream, want none", stats.TeardownRequests, stats.StreamTeardowns)
+	}
+	if err := session.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("close mirror session: %v", err)
+	}
+
+	stats := server.Stats()
+	if stats.TeardownRequests != 0 || stats.StreamTeardowns != 1 {
+		t.Fatalf("TEARDOWN requests = %d session, %d stream, want only the screen stream TEARDOWN", stats.TeardownRequests, stats.StreamTeardowns)
+	}
+	server.mediaMu.Lock()
+	activeMedia := len(server.activeMedia)
+	server.mediaMu.Unlock()
+	if activeMedia != 0 {
+		t.Fatalf("active media sessions after Close = %d, want 0", activeMedia)
+	}
+}
+
 func TestReceiverServerDecryptsLegacyFairPlayVideo(t *testing.T) {
 	for _, test := range []struct {
 		name     string
