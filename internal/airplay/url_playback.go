@@ -117,7 +117,8 @@ type urlPlayback struct {
 	receiverControls chan PlaybackControl
 	queueHeaders     map[string]string
 	skipRecord       bool
-	paused           bool
+	rate             float64
+	scanRestore      *float64
 }
 
 func (p *urlPlayback) setup(ctx context.Context, portMin, portMax int) error {
@@ -231,6 +232,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 			return fmt.Errorf("URL playback %s: %w", command["type"], err)
 		}
 	}
+	p.rate = 1
 	return p.waitForQueue(ctx, events.ready, events.end, eventClosed)
 }
 
@@ -304,6 +306,7 @@ type urlPlaybackEvents struct {
 	end      chan error
 	started  bool
 	controls chan<- PlaybackControl
+	remote   playbackRemote
 }
 
 func decodePlaybackEvent(request eventRequest) (map[string]any, error) {
@@ -334,7 +337,7 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 		return err
 	}
 	if command["type"] == "sendMediaRemoteCommand" {
-		receivePlaybackMediaRemote(command, events.controls, true)
+		events.remote.receive(command, events.controls, true)
 		return nil
 	}
 	if events.ready == nil {
@@ -409,7 +412,7 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	if p.cleanupMethod == "" {
 		p.cleanupMethod, p.cleanupURI = "POST", "/stop"
 	}
-	if err := p.setRate(false); err != nil {
+	if err := p.setRate(1); err != nil {
 		return fmt.Errorf("URL playback rate: %w", err)
 	}
 

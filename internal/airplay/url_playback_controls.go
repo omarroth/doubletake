@@ -18,6 +18,10 @@ const (
 	playbackPause
 	playbackResume
 	PlaybackSeekTo
+	playbackFastForward
+	playbackRewind
+	playbackEndForward
+	playbackEndRewind
 )
 
 // PlaybackControl is a command for the active media playback session.
@@ -42,11 +46,7 @@ func (p *urlPlayback) sendQueueCommand(command map[string]any) error {
 	return p.postPlist("/command", map[string]any{"params": map[string]any{"data": inner}}, p.queueHeaders)
 }
 
-func (p *urlPlayback) setRate(paused bool) error {
-	rate := 1.0
-	if paused {
-		rate = 0
-	}
+func (p *urlPlayback) setRate(rate float64) error {
 	var err error
 	if p.queueHeaders != nil {
 		err = p.sendQueueCommand(map[string]any{"type": "setRate", "rate": rate})
@@ -54,7 +54,8 @@ func (p *urlPlayback) setRate(paused bool) error {
 		_, _, err = p.client.rtspRequest("POST", fmt.Sprintf("/rate?value=%f", rate), "", nil, p.headers)
 	}
 	if err == nil {
-		p.paused = paused
+		p.rate = rate
+		p.scanRestore = nil
 	}
 	return err
 }
@@ -80,7 +81,7 @@ func (p *urlPlayback) playbackInfo() (PlaybackState, any, error) {
 	state.Rate, state.HasRate = plistNumericValue(info["rate"])
 	state.HasRate = state.HasRate && !math.IsNaN(state.Rate) && !math.IsInf(state.Rate, 0)
 	if state.HasRate {
-		p.paused = state.Rate == 0
+		p.rate = state.Rate
 	}
 	return state, info["seekableTimeRanges"], nil
 }
@@ -174,9 +175,35 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 		// Refresh the rate so a change made on the TV is reflected in the
 		// next keyboard toggle. Older receivers may omit the rate.
 		_, _, _ = p.playbackInfo()
-		err = p.setRate(!p.paused)
-	case playbackPause, playbackResume:
-		err = p.setRate(control.Action == playbackPause)
+		if p.rate == 0 {
+			err = p.setRate(1)
+		} else {
+			err = p.setRate(0)
+		}
+	case playbackPause:
+		err = p.setRate(0)
+	case playbackResume:
+		err = p.setRate(1)
+	case playbackFastForward, playbackRewind:
+		restore := p.scanRestore
+		if restore == nil {
+			// A hold may start while paused or at a nonstandard playback speed.
+			// A direction change must preserve the original rate.
+			_, _, _ = p.playbackInfo()
+			rate := p.rate
+			restore = &rate
+		}
+		speed := 2.0
+		if control.Action == playbackRewind {
+			speed = -speed
+		}
+		if err = p.setRate(speed); err == nil {
+			p.scanRestore = restore
+		}
+	case playbackEndForward, playbackEndRewind:
+		if p.scanRestore != nil {
+			err = p.setRate(*p.scanRestore)
+		}
 	case PlaybackSeek, PlaybackSeekTo:
 		err = p.seek(control)
 	case PlaybackStatus:
@@ -234,6 +261,10 @@ func mediaRemoteControl(command map[string]any) PlaybackControl {
 			id = "2"
 		case "stop":
 			id = "3"
+		case "bffd":
+			id = "8"
+		case "brwd":
+			id = "10"
 		case "skpf":
 			id = "17"
 		case "skpb":
@@ -251,6 +282,14 @@ func mediaRemoteControl(command map[string]any) PlaybackControl {
 		return PlaybackControl{Action: PlaybackToggle}
 	case "3":
 		return PlaybackControl{Action: PlaybackStop}
+	case "8":
+		return PlaybackControl{Action: playbackFastForward}
+	case "9":
+		return PlaybackControl{Action: playbackEndForward}
+	case "10":
+		return PlaybackControl{Action: playbackRewind}
+	case "11":
+		return PlaybackControl{Action: playbackEndRewind}
 	case "17", "18":
 		// Match Doubletake's keyboard skip when no interval is supplied.
 		delta, ok := remoteTimeOption(command, "kMRMediaRemoteOptionSkipInterval", 10*time.Second)
@@ -269,9 +308,42 @@ func mediaRemoteControl(command map[string]any) PlaybackControl {
 	return PlaybackControl{}
 }
 
-func receivePlaybackMediaRemote(command map[string]any, controls chan<- PlaybackControl, seekable bool) {
+// Apple's legacy plrs ends the last scan, or plays if there was no hold.
+// Pair events on the event reader, leaving rate changes on the RTSP loop.
+type playbackRemote struct {
+	release PlaybackAction
+}
+
+func (r *playbackRemote) receive(command map[string]any, controls chan<- PlaybackControl, seekable bool) {
 	control := mediaRemoteControl(command)
-	if control.Action == 0 || !seekable && (control.Action == PlaybackSeek || control.Action == PlaybackSeekTo) {
+	modern, _ := command["modernMediaRemoteCommand"].(string)
+	if modern == "" && command["value"] == "plrs" && r.release != 0 {
+		control.Action = r.release
+	}
+	// Track the gesture even for non-seekable audio or a full queue. Otherwise
+	// the release of an ignored hold could start playback on a paused stream.
+	switch control.Action {
+	case 0:
+		return
+	case playbackFastForward:
+		r.release = playbackEndForward
+	case playbackRewind:
+		r.release = playbackEndRewind
+	case playbackEndForward, playbackEndRewind:
+		if control.Action != r.release {
+			return
+		}
+		r.release = 0
+	}
+	if !seekable {
+		switch control.Action {
+		case playbackResume, playbackPause, PlaybackToggle, PlaybackStop:
+		default:
+			return
+		}
+	}
+	// Reserve room for the release even during bursts of remote commands.
+	if r.release != 0 && len(controls)+1 >= cap(controls) && control.Action != PlaybackStop {
 		return
 	}
 	select {

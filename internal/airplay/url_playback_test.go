@@ -163,11 +163,12 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 	var itemID string
 	commands := []string{"insertPlayQueueItem", "setProperty", "setRate"}
 	if receiverPaused != nil {
-		commands = append(commands, "seek", "setRate", "setRate", "seek", "stop")
+		commands = append(commands, "seek", "setRate", "setRate", "setRate", "setRate", "seek", "stop")
 	}
 	stage, commandIndex, polls := 0, 0, 0
 	var rate float64
 	var skippedBack bool
+	var scanStep int
 	for {
 		req, err := readReceiverRequest(state.reader)
 		if err != nil {
@@ -274,24 +275,25 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 				if err := fetchURLPlaybackFixture(ctx, source); err != nil {
 					return err
 				}
-				rate = 1
+				rate = 1.5
 				if err := startURLPlaybackFixtureEvents(event, itemID, receiverPaused != nil, downgrade); err != nil {
 					return err
 				}
-			case 4, 5:
-				want := float64(commandIndex - 4)
+			case 4, 5, 6, 7:
+				// Hold forward, restore the receiver's original speed, pause, resume.
+				want := []float64{2, 1.5, 0, 1}[commandIndex-4]
 				if got, _ := plistNumericValue(command["rate"]); got != want {
 					return fmt.Errorf("rate command = %v, want %g", command, want)
 				}
 				rate = want
-				if commandIndex == 4 {
+				if commandIndex == 6 {
 					close(receiverPaused)
 				}
-			case 3, 6:
+			case 3, 8:
 				wantTicks := 425000 // local +10 seconds
 				if commandIndex == 3 {
 					wantTicks = 152500 // 12.25s precedes the seekable window
-				} // receiver absolute seek
+				}
 				stamp, _ := command["time"].(map[string]any)
 				if command["kind"] != "request" || plistInt(stamp["value"]) != wantTicks ||
 					plistInt(stamp["timescale"]) != 10000 || plistInt(stamp["flags"]) != 1 {
@@ -320,7 +322,17 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			stage++
 		case req.method == "POST" && req.uri == "/scrub?position=27.250000" && !v2 && stage == 4 && !skippedBack:
 			skippedBack = true
-		case req.method == "POST" && req.uri == "/rate?value=0.000000" && !v2 && receiverPaused != nil && stage == 4 && skippedBack:
+		case req.method == "POST" && !v2 && receiverPaused != nil && stage == 4 && skippedBack:
+			// The receiver was paused before the rewind. Release must restore pause.
+			want := []float64{-2, 0, 0}[scanStep]
+			if req.uri != fmt.Sprintf("/rate?value=%f", want) {
+				return fmt.Errorf("legacy scan step %d got %s, want rate %g", scanStep, req.uri, want)
+			}
+			scanStep++
+			if scanStep < 3 {
+				rate = want
+				break
+			}
 			rate = 0
 			stage++
 			close(receiverPaused)
@@ -407,6 +419,15 @@ func startURLPlaybackFixtureEvents(event *receiverHAPStream, itemID string, cont
 		if err := sendURLPlaybackFixtureEvent(event, seek, itemID != ""); err != nil {
 			return err
 		}
+		for _, pair := range [][2]string{{"brwd", "8"}, {"plrs", "9"}} {
+			hold := map[string]any{"type": "sendMediaRemoteCommand", "value": pair[0]}
+			if itemID != "" {
+				hold["modernMediaRemoteCommand"] = pair[1]
+			}
+			if err := sendURLPlaybackFixtureEvent(event, hold, itemID != ""); err != nil {
+				return err
+			}
+		}
 		if itemID != "" {
 			playing := map[string]any{"type": "playbackState", "name": "playing", "item": map[string]any{"uuid": itemID}}
 			if err := sendURLPlaybackFixtureEvent(event, playing, true); err != nil {
@@ -472,7 +493,10 @@ func TestReceiverMediaRemoteSeek(t *testing.T) {
 		}
 	}
 	controls := make(chan PlaybackControl, 1)
-	receivePlaybackMediaRemote(map[string]any{"value": "skpf"}, controls, false)
+	var remote playbackRemote
+	for _, value := range []string{"skpf", "brwd", "plrs", "bffd", "plrs"} {
+		remote.receive(map[string]any{"value": value}, controls, false)
+	}
 	if len(controls) != 0 {
 		t.Fatal("sent seek to non-seekable buffered audio")
 	}
@@ -542,4 +566,43 @@ func TestReceiverMediaRemoteSeekRanges(t *testing.T) {
 			t.Errorf("accepted invalid ranges %v", invalid)
 		}
 	}
+}
+
+func TestReceiverMediaRemoteScan(t *testing.T) {
+	controls := make(chan PlaybackControl, 4)
+	var remote playbackRemote
+	modern := func(id string) {
+		remote.receive(map[string]any{"modernMediaRemoteCommand": id}, controls, true)
+	}
+	legacy := func(value string) {
+		remote.receive(map[string]any{"value": value}, controls, true)
+	}
+	check := func(want ...PlaybackAction) {
+		t.Helper()
+		if len(controls) != len(want) {
+			t.Fatalf("queued %d actions, want %v", len(controls), want)
+		}
+		for _, action := range want {
+			if got := (<-controls).Action; got != action {
+				t.Fatalf("got %v, want %v", got, action)
+			}
+		}
+	}
+	modern("8")
+	modern("10")
+	modern("9") // Late release from the other direction.
+	modern("11")
+	modern("11")
+	check(playbackFastForward, playbackRewind, playbackEndRewind)
+	legacy("bffd")
+	legacy("paus")
+	legacy("plrs")
+	check(playbackFastForward, playbackPause, playbackEndForward)
+	legacy("plrs")
+	check(playbackResume)
+	for range 10 {
+		legacy("brwd")
+	}
+	legacy("plrs")
+	check(playbackRewind, playbackRewind, playbackRewind, playbackEndRewind)
 }

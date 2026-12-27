@@ -226,6 +226,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		if cfg.Buffered {
 			bufferedControls = make(chan PlaybackControl, 8)
 		}
+		var remote playbackRemote
 		failPlayback := func(failure error) {
 			select {
 			case downgrade <- failure:
@@ -246,7 +247,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 					return err
 				}
 				if bufferedControls != nil {
-					receivePlaybackMediaRemote(command, bufferedControls, false)
+					remote.receive(command, bufferedControls, false)
 				}
 			case "updateTimingPeerInfo":
 				if clock != nil {
