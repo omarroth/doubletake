@@ -186,7 +186,6 @@ Common options:
 | `-no-audio` | Disable audio |
 | `-no-video` | Stream audio only to a receiver with a supported audio endpoint |
 | `-target-latency-ms MS` | Override the audio/video playout budget |
-| `-mirror-timing auto\|ntp\|ptp` | Mirroring defaults to NTP. Use `ptp` to prefer PTP on capable receivers with NTP fallback |
 | `-fairplay-version 0\|2\|3` | Select a mirroring FairPlay SAP version (default: auto) |
 | `-debug` | Enable diagnostic logging |
 
@@ -303,6 +302,9 @@ active group's lead. If a receiver needs a larger lead, start it first or set
 the transport, clock and playout leads for each destination.
 AirPlay 2 uses transient pairing or saved HomeKit credentials. Speakers that
 require a new persistent pairing cannot be enrolled in audio-only mode yet.
+
+Screen mirroring uses NTP from the first SETUP, including when sending screen
+audio. Direct AirPlay 2 audio selects PTP when the receiver supports it.
 
 Direct AirPlay 2 PTP audio binds UDP ports 319 and 320 independently of
 `-port-range`. If it cannot bind them, doubletake tries AirPlay 2 with NTP.

@@ -21,7 +21,6 @@ const (
 )
 
 type receiverCompatibility struct {
-	timing                 string
 	mediaSecurity          mediaSecurityMode
 	recordBeforeMediaSetup bool
 	audioConnections       audioConnectionLayout
@@ -77,7 +76,6 @@ func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool) 
 	// encrypt its control connection while still requiring FairPlay/AES media.
 	coreUtilsMedia := encrypted && info.supportsCoreUtilsPairing()
 	policy := receiverCompatibility{
-		timing:           timingProtocolNTP,
 		mediaSecurity:    mediaSecurityLegacyAES,
 		audioConnections: audioLayoutControlPort,
 		audioCodec:       audioCodec,
@@ -112,14 +110,6 @@ func compatibilityForReceiver(info *ReceiverInfo, encrypted, audioEnabled bool) 
 			supportsMediaDataControlSourceVersion(info.SourceVersion)
 	policy.audioRFC2198 = info.HasFeature(featureRFC2198Redundancy)
 
-	// The sender gates PTP on both feature 41 and SourceVersion 354.54.6. PTP is
-	// meaningful here only after pair-verify actually encrypted the control
-	// channel. Receivers which advertise PTP but decline it during SETUP are
-	// handled from that protocol response rather than by model or version rules.
-	if encrypted && info.supportsPTP() {
-		policy.timing = timingProtocolPTP
-	}
-
 	return policy, nil
 }
 
@@ -144,6 +134,24 @@ func screenAudioCodec(info *ReceiverInfo, allowAACELD bool) (AudioCodec, error) 
 		"receiver advertises unsupported supportedFormats.screenStream mask 0x%x (need ALAC 0x%x or AAC-ELD 0x%x)",
 		mask, screenAudioFormatALAC, screenAudioFormatAACELD44100Stereo,
 	)
+}
+
+type clockUsage uint8
+
+const (
+	clockScreen clockUsage = iota
+	clockPlayback
+)
+
+// endpoint_getPreferredNetworkClockType (AirPlaySender 21H16 and 26A5388g)
+// gates PTP by primary usage before checking SupportsPTP. Standalone mirroring
+// leaves Apple's enableMirroringPTP setting off, even with screen audio.
+// Probing PTP first can strand a receiver in a partial session (issue #88).
+func (info *ReceiverInfo) preferredTiming(usage clockUsage, encrypted bool) string {
+	if usage == clockPlayback && encrypted && info.supportsPTP() {
+		return timingProtocolPTP
+	}
+	return timingProtocolNTP
 }
 
 func (info *ReceiverInfo) supportsPTP() bool {

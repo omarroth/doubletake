@@ -68,7 +68,7 @@ func TestReceiverServerEndToEndProfiles(t *testing.T) {
 				}
 			}
 
-			session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
+			session, err := setupMirrorWithPTPForTest(ctx, client, StreamConfig{NoAudio: true})
 			if err != nil {
 				t.Fatalf("setup mirror: %v", err)
 			}
@@ -152,7 +152,7 @@ func TestReceiverServerFallsBackWhenPTPClockIdentityIsMissing(t *testing.T) {
 		t.Fatalf("pair: %v", err)
 	}
 
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
+	session, err := setupMirrorWithPTPForTest(ctx, client, StreamConfig{NoAudio: true})
 	if err != nil {
 		t.Fatalf("setup mirror: %v", err)
 	}
@@ -1124,7 +1124,7 @@ func TestReceiverServerCombinedCodePairsAndAnswersDigest(t *testing.T) {
 	if !client.encrypted {
 		t.Fatal("code pairing did not establish encrypted HAP control")
 	}
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
+	session, err := setupMirrorWithPTPForTest(ctx, client, StreamConfig{NoAudio: true})
 	if err != nil {
 		t.Fatalf("Digest-protected setup: %v", err)
 	}

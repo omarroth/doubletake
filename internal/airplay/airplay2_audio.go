@@ -90,7 +90,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	var clock *sharedPTPClock
 	var releaseClock func()
 	var ptpBindErr error
-	if info.supportsPTP() {
+	if info.preferredTiming(clockPlayback, client.encrypted) == timingProtocolPTP {
 		pool := cfg.ptpPool
 		if pool == nil {
 			pool = &directAudioPTP

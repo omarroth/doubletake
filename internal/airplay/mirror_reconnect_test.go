@@ -11,6 +11,12 @@ import (
 	"time"
 )
 
+// Exercise the optional Apple mirroring PTP path without exposing a sender flag.
+func setupMirrorWithPTPForTest(ctx context.Context, client *AirPlayClient, cfg StreamConfig) (*MirrorSession, error) {
+	timing := client.info.preferredTiming(clockPlayback, client.encrypted)
+	return client.setupMirrorWithTiming(ctx, cfg, nil, false, timing)
+}
+
 func TestReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T) {
 	// Transient pairing must be redone on the new connection; a PIN pairing
 	// is re-verified with the long-term keys it already holds.
@@ -57,7 +63,7 @@ func testReceiverWithoutPTPTimelineFallsBackToNTP(t *testing.T, auth ReceiverAut
 			t.Fatal(err)
 		}
 	}
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true, MirrorPTP: true})
+	session, err := setupMirrorWithPTPForTest(ctx, client, StreamConfig{NoAudio: true})
 	if err != nil {
 		t.Fatalf("setup mirror: %v", err)
 	}
@@ -158,23 +164,46 @@ func TestMirrorReconnectCancelsStalledInfo(t *testing.T) {
 	}
 }
 
-func TestMirrorDefaultsToNTPEvenWhenPTPAdvertised(t *testing.T) {
-	server, client, ctx := newReceiverServerTestPair(t, ReceiverConfig{
-		Profile: ReceiverProfileLG, OmitPTPClockIdentity: true,
-	})
-	if err := client.Pair(ctx, ""); err != nil {
-		t.Fatal(err)
-	}
-	session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	if session.timingProtocol != timingProtocolNTP || session.mediaClock != nil {
-		t.Fatalf("clock = %q (%t), want NTP", session.timingProtocol, session.mediaClock != nil)
-	}
-	if stats := server.Stats(); stats.Connections != 1 || stats.TeardownRequests != 0 {
-		t.Fatalf("default NTP retried SETUP: %+v", stats)
+func TestMirrorStartsWithNTPWhenPTPAdvertised(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		profile ReceiverProfile
+		noAudio bool
+	}{
+		{"modern with audio", ReceiverProfileModern, false},
+		{"LG with audio", ReceiverProfileLG, false},
+		{"LG without audio", ReceiverProfileLG, true},
+		{"Roku with audio", ReceiverProfileRoku, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := ReceiverConfig{Profile: tt.profile}
+			if tt.profile == ReceiverProfileRoku {
+				cfg.Auth, cfg.Code = ReceiverAuthCombined, "1234"
+			}
+			server, client, ctx := newReceiverServerTestPair(t, cfg)
+			if err := client.Pair(ctx, cfg.Code); err != nil {
+				t.Fatal(err)
+			}
+			if client.info.SupportsFairPlaySAP() {
+				if err := client.FairPlaySetup(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !client.encrypted || !client.info.supportsPTP() {
+				t.Fatal("test requires a PTP-capable encrypted endpoint")
+			}
+			session, err := client.SetupMirror(ctx, StreamConfig{NoAudio: tt.noAudio})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			if session.timingProtocol != timingProtocolNTP || session.mediaClock != nil {
+				t.Fatalf("clock = %q (%t), want NTP", session.timingProtocol, session.mediaClock != nil)
+			}
+			if stats := server.Stats(); stats.Connections != 1 || stats.TeardownRequests != 0 {
+				t.Fatalf("unexpected timing retry: %+v", stats)
+			}
+		})
 	}
 }
 

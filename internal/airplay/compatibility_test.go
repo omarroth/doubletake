@@ -33,9 +33,6 @@ func TestReceiverCompatibilityUsesIndependentCapabilities(t *testing.T) {
 	info.SupportedFormats = StreamFormats{ScreenStream: FormatMask(screenAudioFormatALAC)}
 
 	got := mustCompatibility(t, &info, true)
-	if got.timing != timingProtocolPTP {
-		t.Fatalf("PTP policy timing = %q, want PTP", got.timing)
-	}
 	if got.mediaSecurity != mediaSecurityChaCha || got.audioConnections != audioLayoutStreamConnections {
 		t.Fatalf("audio policy = security %d/layout %d, want ChaCha/streamConnections", got.mediaSecurity, got.audioConnections)
 	}
@@ -173,9 +170,11 @@ func TestPTPRequiresCapabilityVersionAndEncryption(t *testing.T) {
 		}(), encrypted: true, want: timingProtocolPTP},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got := mustCompatibility(t, &test.info, test.encrypted)
-			if got.timing != test.want {
-				t.Fatalf("timing = %q, want %q", got.timing, test.want)
+			if got := test.info.preferredTiming(clockScreen, test.encrypted); got != timingProtocolNTP {
+				t.Fatalf("screen timing = %q, want NTP", got)
+			}
+			if got := test.info.preferredTiming(clockPlayback, test.encrypted); got != test.want {
+				t.Fatalf("playback timing = %q, want %q", got, test.want)
 			}
 		})
 	}

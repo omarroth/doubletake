@@ -648,19 +648,18 @@ func (c *AirPlayClient) closeUnsafeMirrorControlConnection() {
 	}
 }
 
-// Apple's endpoint_getPreferredNetworkClockType gates screen PTP on
-// enableMirroringPTP independently of the receiver's SupportsPTP capability.
-// Use NTP for a standalone screen session unless PTP was requested.
-// If the receiver then rejects that session timing or never supplies a clock,
-// release the partial session and retry once with NTP. The fallback is based on
-// the live protocol exchange rather than a receiver model or software version.
 func (c *AirPlayClient) setupMirrorSession(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool) (*MirrorSession, error) {
-	timingOverride := ""
-	if !cfg.MirrorPTP || c.ntpFallback {
-		timingOverride = timingProtocolNTP
+	timing := c.info.preferredTiming(clockScreen, c.encrypted)
+	return c.setupMirrorWithTiming(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timing)
+}
+
+// Keep clock recovery local to sessions that actually attempted PTP.
+func (c *AirPlayClient) setupMirrorWithTiming(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool, timing string) (*MirrorSession, error) {
+	if timing != timingProtocolPTP || c.ntpFallback {
+		return c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingProtocolNTP)
 	}
-	session, err := c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingOverride)
-	if !errors.Is(err, errPTPClockUnavailable) || c.ntpFallback || ctx.Err() != nil {
+	session, err := c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timing)
+	if !errors.Is(err, errPTPClockUnavailable) || ctx.Err() != nil {
 		return session, err
 	}
 	dbg("[SETUP] advertised PTP was unavailable during SETUP; retrying the session with NTP")
@@ -671,7 +670,7 @@ func (c *AirPlayClient) setupMirrorSession(ctx context.Context, cfg StreamConfig
 	return c.setupMirrorSessionAttempt(ctx, cfg, prepareVideoCapture, captureMayReportMinimumLead, timingProtocolNTP)
 }
 
-func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool, timingOverride string) (*MirrorSession, error) {
+func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg StreamConfig, prepareVideoCapture func(width, height int, codec VideoCodec) (VideoPreparationResult, error), captureMayReportMinimumLead bool, timingProtocol string) (*MirrorSession, error) {
 	if err := ValidateVideoCodec(string(cfg.VideoCodec)); err != nil {
 		return nil, err
 	}
@@ -699,11 +698,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		}
 		dbg("[SETUP] screen audio codec=%s (advertised formats=0x%x, AAC-ELD encoder=%t)", codec, uint64(formats), aacELDEncoderAvailable)
 	}
-	if timingOverride != "" {
-		policy.timing = timingOverride
-	}
 	sourceVersion := airPlaySourceVersion
-	timingProtocol := policy.timing
 	var clock *mediaClock
 	if timingProtocol == timingProtocolPTP {
 		clock = &mediaClock{}

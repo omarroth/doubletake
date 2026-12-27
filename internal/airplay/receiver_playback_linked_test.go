@@ -18,22 +18,24 @@ func TestReceiverHeadlessPlaybackProfiles(t *testing.T) {
 		t.Skip("requires x264 and GStreamer libav decoders")
 	}
 	for _, test := range []struct {
-		name                             string
-		profile                          ReceiverProfile
-		alac                             bool
-		drop                             int
-		ntp, hevc, rawOnly, defaultClock bool
-		auth                             ReceiverAuthMode
-		reconnect                        bool
+		name                        string
+		profile                     ReceiverProfile
+		alac                        bool
+		drop                        int
+		ntp, hevc, rawOnly, testPTP bool
+		sourceVersion               string
+		auth                        ReceiverAuthMode
+		reconnect                   bool
 	}{
 		{name: "modern", profile: ReceiverProfileModern},
-		{name: "modern-default-clock", profile: ReceiverProfileModern, defaultClock: true},
+		{name: "modern-ptp", profile: ReceiverProfileModern, testPTP: true},
 		{name: "modern-alac", profile: ReceiverProfileModern, alac: true},
 		{name: "modern-saved-pin", profile: ReceiverProfileModern, alac: true, auth: ReceiverAuthPIN, reconnect: true},
 		{name: "modern-ntp-early-record", profile: ReceiverProfileModern, alac: true, ntp: true},
 		{name: "modern-hevc", profile: ReceiverProfileModern, alac: true, hevc: true},
 		{name: "roku", profile: ReceiverProfileRoku},
 		{name: "lg", profile: ReceiverProfileLG, alac: true},
+		{name: "lg-377.40-missing-clock-id", profile: ReceiverProfileLG, alac: true, sourceVersion: "377.40.00"},
 		{name: "appletv3", profile: ReceiverProfileAppleTV3},
 		{name: "appletv3-alac", profile: ReceiverProfileAppleTV3, alac: true},
 		{name: "appletv3-saved-pin", profile: ReceiverProfileAppleTV3, auth: ReceiverAuthPIN, reconnect: true},
@@ -65,6 +67,11 @@ func TestReceiverHeadlessPlaybackProfiles(t *testing.T) {
 				ForceNTP: test.ntp, AcceptEarlyRecord: test.ntp,
 				Auth: test.auth, Code: code,
 			}, func(server *ReceiverServer) {
+				if test.sourceVersion != "" {
+					// Issue #88 reports feature 41 but no ClockID on this firmware.
+					server.profile.sourceVersion = test.sourceVersion
+					server.profile.providePTPClockIdentity = false
+				}
 				if test.rawOnly {
 					server.profile.features = 0x1e5a7ffff7
 					server.profile.pairing = receiverPairingRawOnly
@@ -92,15 +99,31 @@ func TestReceiverHeadlessPlaybackProfiles(t *testing.T) {
 			}
 			// Leave CPU-decoder startup room in CI; this verifies negotiated
 			// presentation timestamps rather than benchmarking plugin cold start.
-			cfg := StreamConfig{MirrorPTP: !test.defaultClock, TargetWidth: 320, TargetHeight: 180, VideoCodec: codec, PlayoutLatency: 500 * time.Millisecond}
+			cfg := StreamConfig{TargetWidth: 320, TargetHeight: 180, VideoCodec: codec, PlayoutLatency: 500 * time.Millisecond}
 			if test.alac {
 				cfg.PreferredAudioCodec = AudioCodecALAC
 			}
-			session, err := client.SetupMirror(ctx, cfg)
+			setup := client.SetupMirror
+			if test.testPTP {
+				setup = func(ctx context.Context, cfg StreamConfig) (*MirrorSession, error) {
+					return setupMirrorWithPTPForTest(ctx, client, cfg)
+				}
+			}
+			session, err := setup(ctx, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer session.Close()
+			wantClock := timingProtocolNTP
+			if test.testPTP {
+				wantClock = timingProtocolPTP
+			}
+			if session.timingProtocol != wantClock || (session.mediaClock != nil) != test.testPTP {
+				t.Fatalf("clock = %s, media clock present = %t, want %s", session.timingProtocol, session.mediaClock != nil, wantClock)
+			}
+			if stats := server.Stats(); !test.reconnect && (stats.Connections != 1 || stats.TeardownRequests != 0) {
+				t.Fatalf("unexpected session retry: %+v", stats)
+			}
 			capture, err := StartTestCapture(ctx, CaptureConfig{FPS: 10, Bitrate: 500, HWAccel: "none", VideoCodec: codec, MaxWidth: 320, MaxHeight: 180})
 			if err != nil {
 				t.Fatal(err)
@@ -134,6 +157,9 @@ func TestReceiverHeadlessPlaybackProfiles(t *testing.T) {
 					t.Fatalf("headless playback failed: %+v; video crypto=%d", p, stats.VideoCryptoErrors)
 				}
 				if p.VideoPlayed >= 8 && p.AudioPlayedSamples >= 22050 {
+					if !test.testPTP && (stats.TimingProbes == 0 || stats.TimingReplies == 0) {
+						t.Fatalf("no completed NTP exchange: probes=%d replies=%d", stats.TimingProbes, stats.TimingReplies)
+					}
 					if p.VideoWidth != 320 || p.VideoHeight != 180 || p.VideoChanges < 2 {
 						t.Fatalf("decoded video content: %+v", p)
 					}
