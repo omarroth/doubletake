@@ -1730,10 +1730,12 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 	}
 	var rateReceiverID uint64
 	var transportSampler *videoTransportSampler
+	if capture.displayRate != nil {
+		rateReceiverID = capture.displayRate.attachReceiver()
+		defer capture.displayRate.detachReceiver(rateReceiverID)
+		capture.displayRate.setDisplayFPS(rateReceiverID, s.events.maxFPS())
+	}
 	if capture.rate != nil {
-		rateReceiverID = capture.rate.attachReceiver()
-		defer capture.rate.detachReceiver(rateReceiverID)
-		capture.rate.setDisplayFPS(rateReceiverID, s.events.maxFPS())
 		transportSampler = newVideoTransportSampler(s.dataConn)
 	}
 	codec := normalizeVideoCodec(s.videoCodec)
@@ -1772,7 +1774,7 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 					if capture.canvas != nil {
 						capture.canvas.refresh(s)
 					}
-					capture.rate.setDisplayFPS(rateReceiverID, s.events.maxFPS())
+					capture.displayRate.setDisplayFPS(rateReceiverID, s.events.maxFPS())
 					resendConfig.Store(true)
 					if err := capture.RequestKeyFrame(); err != nil {
 						dbg("[STREAM] receiver requested a keyframe: %v", err)

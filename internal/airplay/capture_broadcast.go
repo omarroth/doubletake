@@ -712,6 +712,7 @@ func (s *BroadcastSink) AsCapture() *ScreenCapture {
 		// Sinks share rate policy with the one encoder they consume. They must
 		// not inherit runtime ownership: stopping one sink must never stop the
 		// encoder used by its peers.
+		capture.displayRate = s.owner.src.displayRate
 		capture.rate = s.owner.src.rate
 		capture.canvas = s.owner.src.canvas
 		capture.requestSourceKeyFrame = s.owner.src.RequestKeyFrame

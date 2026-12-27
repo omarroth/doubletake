@@ -113,20 +113,23 @@ const (
 
 // ScreenCapture manages a desktop or media capture backend.
 type ScreenCapture struct {
-	stdout   io.ReadCloser
-	frames   videoAccessUnitReader
-	cancel   context.CancelFunc
-	runtime  captureRuntimeController
-	rate     *videoRateController
-	canvas   *liveCanvas
-	pwNodeID uint32
-	portal   io.Closer     // portal session (must stay open for Wayland)
-	waitCh   chan struct{} // closed when process exits
-	waitErr  error         // set before waitCh is closed
-	stopped  bool
-	stopOnce sync.Once
-	formatMu sync.RWMutex
-	format   CaptureFormat
+	stdout  io.ReadCloser
+	frames  videoAccessUnitReader
+	cancel  context.CancelFunc
+	runtime captureRuntimeController
+	// Display limits always apply. Only adaptive sessions feed network
+	// measurements into the same controller through rate.
+	displayRate *videoRateController
+	rate        *videoRateController
+	canvas      *liveCanvas
+	pwNodeID    uint32
+	portal      io.Closer     // portal session (must stay open for Wayland)
+	waitCh      chan struct{} // closed when process exits
+	waitErr     error         // set before waitCh is closed
+	stopped     bool
+	stopOnce    sync.Once
+	formatMu    sync.RWMutex
+	format      CaptureFormat
 	// Synthetic relays have no process exit status. Their readers own terminal
 	// errors even after waitCh closes; treating that channel as EOF loses them.
 	streamOnly bool
@@ -1925,18 +1928,21 @@ func (sc *ScreenCapture) enableAutomaticVideoRateControl(cfg CaptureConfig) {
 		size := canvasSize{format.Width, format.Height}
 		sc.canvas = &liveCanvas{runtime: runtime, original: size, current: size, receivers: make(map[*MirrorSession]canvasSize), source: sc}
 	}
-	if cfg.Bitrate > 0 {
-		return
-	}
-	sc.rate = newVideoRateController(sc.runtime, format.BitrateKbps, format.FPS, func(state videoRateState) {
+	adaptive := cfg.Bitrate <= 0
+	sc.displayRate = newVideoRateController(sc.runtime, format.BitrateKbps, format.FPS, func(state videoRateState) {
 		sc.formatMu.Lock()
-		sc.format.Adaptive = true
-		sc.format.BitrateKbps = state.bitrateKbps
 		sc.format.FPS = state.fps
-		sc.format.EstimatedBandwidthKbps = state.estimatedBandwidthKbps
-		sc.format.RateControlReceivers = state.receivers
+		if adaptive {
+			sc.format.Adaptive = true
+			sc.format.BitrateKbps = state.bitrateKbps
+			sc.format.EstimatedBandwidthKbps = state.estimatedBandwidthKbps
+			sc.format.RateControlReceivers = state.receivers
+		}
 		sc.formatMu.Unlock()
 	})
+	if adaptive {
+		sc.rate = sc.displayRate
+	}
 }
 
 // SupportsRuntimeVideoControl reports whether this capture owns an in-process

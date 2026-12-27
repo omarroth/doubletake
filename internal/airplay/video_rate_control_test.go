@@ -256,3 +256,38 @@ func TestAutomaticVideoRateControlHonorsExplicitBitrate(t *testing.T) {
 		t.Fatal("automatic linked capture did not enable rate control")
 	}
 }
+
+func TestFixedBitrateSharesDisplayFPSLimits(t *testing.T) {
+	runtime := &fakeCaptureRuntimeController{}
+	src := &ScreenCapture{runtime: runtime, format: CaptureFormat{FPS: 60, BitrateKbps: 4000}}
+	src.enableAutomaticVideoRateControl(CaptureConfig{FPS: 60, Bitrate: 4000})
+	broadcast := NewBroadcastCapture(src)
+	a, b := broadcast.AddSink(), broadcast.AddSink()
+	defer a.Close()
+	defer b.Close()
+	first, second := a.AsCapture(), b.AsCapture()
+	if first.displayRate == nil || first.displayRate != second.displayRate || first.rate != nil || second.rate != nil {
+		t.Fatal("fixed bitrate sinks must share only display control")
+	}
+	check := func(fps int) {
+		t.Helper()
+		got := src.Format()
+		if got.FPS != fps || got.BitrateKbps != 4000 || got.Adaptive || len(runtime.bitrates) != 0 {
+			t.Fatalf("want %d fps at fixed 4000 kbps, got %+v, bitrate writes %v", fps, got, runtime.bitrates)
+		}
+	}
+	x, y := first.displayRate.attachReceiver(), second.displayRate.attachReceiver()
+	first.displayRate.setDisplayFPS(x, 30)
+	check(30)
+	second.displayRate.setDisplayFPS(y, 24)
+	check(24)
+	first.displayRate.setDisplayFPS(x, 50)
+	check(24)
+	second.displayRate.detachReceiver(y)
+	check(50)
+	first.displayRate.setDisplayFPS(x, 120)
+	check(60)
+	first.displayRate.setDisplayFPS(x, 25)
+	first.displayRate.detachReceiver(x)
+	check(60)
+}
