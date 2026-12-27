@@ -713,6 +713,7 @@ func (s *BroadcastSink) AsCapture() *ScreenCapture {
 		// not inherit runtime ownership: stopping one sink must never stop the
 		// encoder used by its peers.
 		capture.rate = s.owner.src.rate
+		capture.canvas = s.owner.src.canvas
 		capture.requestSourceKeyFrame = s.owner.src.RequestKeyFrame
 	}
 	if s.owner != nil && s.owner.frames {

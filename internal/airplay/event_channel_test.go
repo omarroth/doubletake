@@ -350,3 +350,43 @@ func TestDirectAudioDowngrade(t *testing.T) {
 		t.Fatalf("downgrade failure = %v", err)
 	}
 }
+
+type testCanvasRuntime struct {
+	fakeCaptureRuntimeController
+	changes []canvasSize
+}
+
+func (r *testCanvasRuntime) setCanvas(w, h int) error {
+	r.changes = append(r.changes, canvasSize{w, h})
+	return nil
+}
+
+func TestSharedLiveCanvasLimits(t *testing.T) {
+	runtime := &testCanvasRuntime{}
+	source := &ScreenCapture{runtime: runtime, format: CaptureFormat{Encoder: "x264enc", Width: 1280, Height: 720}}
+	source.enableAutomaticVideoRateControl(CaptureConfig{Bitrate: 6000})
+	a := &MirrorSession{videoCodec: VideoCodecH264, events: &mirrorEvents{targetWidth: 1600, targetHeight: 900}}
+	b := &MirrorSession{videoCodec: VideoCodecH264, events: &mirrorEvents{}}
+	for _, s := range []*MirrorSession{a, b} {
+		if _, err := s.events.prepare(&ReceiverInfo{}); err != nil {
+			t.Fatal(err)
+		}
+		source.canvas.attach(s)
+	}
+	update := func(s *MirrorSession, w, h int) {
+		if err := s.events.update(map[string]any{"displays": []any{map[string]any{"widthPixels": w, "heightPixels": h}}}); err != nil {
+			t.Fatal(err)
+		}
+		source.canvas.refresh(s)
+	}
+	update(a, 1920, 1080)
+	if len(runtime.changes) > 0 {
+		t.Fatal("exceeded unchanged receiver limit")
+	}
+	update(b, 640, 360)
+	source.canvas.detach(b)
+	update(b, 320, 180)
+	if len(runtime.changes) != 2 || runtime.changes[0] != (canvasSize{640, 360}) || runtime.changes[1] != (canvasSize{1600, 900}) {
+		t.Fatalf("changes %+v", runtime.changes)
+	}
+}

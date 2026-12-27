@@ -50,6 +50,13 @@ on shutdown; use `-hwaccel none` to compare software encoding on affected system
 Automatic HEVC/high-resolution selection requires receiver support and a
 successful local NVENC 4K timing probe. Forced `-video-codec hevc` also permits
 x265. Explicit resolutions are fitted within receiver and codec limits.
+When a receiver updates its display dimensions during desktop mirroring,
+the linked GStreamer pipelines for x264, x265 and OpenH264 can resize without
+reconnecting. The codec stays fixed and any explicit resolution still limits
+the output. A shared capture follows the smallest width and height supported
+by its active receivers. Hardware encoders and media files keep their initial
+dimensions.
+
 Desktop capture stays SDR. During HEVC media playback, if the receiver's
 active HDR10 or HLG mode lists HEVC Main 10, GStreamer can preserve compatible
 10-bit input through x265 or NVENC. An 8-bit input path remains available.

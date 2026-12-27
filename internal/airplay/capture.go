@@ -118,6 +118,7 @@ type ScreenCapture struct {
 	cancel   context.CancelFunc
 	runtime  captureRuntimeController
 	rate     *videoRateController
+	canvas   *liveCanvas
 	pwNodeID uint32
 	portal   io.Closer     // portal session (must stay open for Wayland)
 	waitCh   chan struct{} // closed when process exits
@@ -1034,16 +1035,21 @@ func waylandFramePacingStage() gstStage {
 // PipeWire combinations. compositor's live aggregation clock continues after
 // the source goes idle without retaining a portal-owned buffer.
 
-func waylandLiveCadenceStages(format string, width, height, fps int) []gstStage {
+func waylandLiveCadenceStages(encoder encoderResult, width, height, fps int) []gstStage {
+	format := encoder.rawFormat
 	caps := fmt.Sprintf("video/x-raw,format=%s,pixel-aspect-ratio=1/1,framerate=%d/1", format, fps)
 	if width > 1 && height > 1 {
 		caps = fmt.Sprintf(
 			"video/x-raw,format=%s,width=%d,height=%d,pixel-aspect-ratio=1/1,framerate=%d/1",
 			format, width&^1, height&^1, fps)
 	}
+	output := gstStage{caps}
+	if supportsLiveCanvas(encoder.name) && width > 1 && height > 1 {
+		output = gstStage{"capsfilter", "name=doubletake-cadence", "caps=" + caps}
+	}
 	return []gstStage{
 		{"compositor", "force-live=true", "ignore-inactive-pads=true", "background=black"},
-		{caps},
+		output,
 	}
 }
 
@@ -1078,6 +1084,16 @@ func receiverScaleStages(maxWidth, maxHeight int) []gstStage {
 	}
 }
 
+func appendReceiverScale(args []string, encoder encoderResult, w, h int) []string {
+	for _, stage := range receiverScaleStages(w, h) {
+		if len(stage) == 1 && supportsLiveCanvas(encoder.name) {
+			stage = gstStage{"capsfilter", "name=doubletake-canvas", "caps=" + stage[0]}
+		}
+		args = appendGstStage(args, stage)
+	}
+	return args
+}
+
 // buildGstVideoPipeline joins source-specific stages to the one scaling,
 // encoding, and Annex-B output path used by Wayland, X11, and synthetic test
 // capture. beforeConvert and afterScale preserve the few ordering requirements
@@ -1090,9 +1106,7 @@ func buildGstVideoPipeline(source gstStage, beforeConvert, afterScale []gstStage
 
 	args = appendGstStage(args, gstStage{"videoconvert"})
 	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s", encoder.rawFormat)})
-	for _, stage := range receiverScaleStages(maxWidth, maxHeight) {
-		args = appendGstStage(args, stage)
-	}
+	args = appendReceiverScale(args, encoder, maxWidth, maxHeight)
 	for _, stage := range afterScale {
 		args = appendGstStage(args, stage)
 	}
@@ -1235,12 +1249,10 @@ func buildSystemWaylandVideoPipeline(fd int, nodeID uint32, fps int, encoder enc
 	args = appendGstStage(args, gstStage{"videoflip", "video-direction=auto"})
 	// Scale in the staging layout so the forced final conversion runs at the
 	// receiver canvas rather than at a potentially much larger HiDPI source size.
-	for _, stage := range receiverScaleStages(maxWidth, maxHeight) {
-		args = appendGstStage(args, stage)
-	}
+	args = appendReceiverScale(args, encoder, maxWidth, maxHeight)
 	args = appendGstStage(args, gstStage{"videoconvert"})
 	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s", encoder.rawFormat)})
-	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps) {
+	for _, stage := range waylandLiveCadenceStages(encoder, maxWidth, maxHeight, fps) {
 		args = appendGstStage(args, stage)
 	}
 	args = appendGstStage(args, lowLatencyVideoQueueStage())
@@ -1263,14 +1275,12 @@ func buildVAPostprocPlainRawWaylandVideoPipeline(fd int, nodeID uint32, fps int,
 		return buildSystemWaylandVideoPipeline(fd, nodeID, fps, encoder, maxWidth, maxHeight, timestampedOutput)
 	}
 	args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s", postprocFormat)})
-	for _, stage := range receiverScaleStages(maxWidth, maxHeight) {
-		args = appendGstStage(args, stage)
-	}
+	args = appendReceiverScale(args, encoder, maxWidth, maxHeight)
 	if postprocFormat != encoder.rawFormat {
 		args = appendGstStage(args, gstStage{"videoconvert"})
 		args = appendGstStage(args, gstStage{fmt.Sprintf("video/x-raw,format=%s", encoder.rawFormat)})
 	}
-	for _, stage := range waylandLiveCadenceStages(encoder.rawFormat, maxWidth, maxHeight, fps) {
+	for _, stage := range waylandLiveCadenceStages(encoder, maxWidth, maxHeight, fps) {
 		args = appendGstStage(args, stage)
 	}
 	args = appendGstStage(args, lowLatencyVideoQueueStage())
@@ -1907,10 +1917,17 @@ func (sc *ScreenCapture) Format() CaptureFormat {
 }
 
 func (sc *ScreenCapture) enableAutomaticVideoRateControl(cfg CaptureConfig) {
-	if sc == nil || sc.runtime == nil || cfg.Bitrate > 0 {
+	if sc == nil || sc.runtime == nil {
 		return
 	}
 	format := sc.Format()
+	if runtime, ok := sc.runtime.(canvasRuntime); ok && !sc.finite && format.Width > 0 && format.Height > 0 && supportsLiveCanvas(format.Encoder) {
+		size := canvasSize{format.Width, format.Height}
+		sc.canvas = &liveCanvas{runtime: runtime, original: size, current: size, receivers: make(map[*MirrorSession]canvasSize), source: sc}
+	}
+	if cfg.Bitrate > 0 {
+		return
+	}
 	sc.rate = newVideoRateController(sc.runtime, format.BitrateKbps, format.FPS, func(state videoRateState) {
 		sc.formatMu.Lock()
 		sc.format.Adaptive = true

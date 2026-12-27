@@ -242,6 +242,27 @@ static int dt_gst_pipeline_set_v4l2_bitrate(DTGstPipeline *p, guint value, char 
 	return 1;
 }
 
+static int dt_gst_set_canvas(DTGstPipeline *p, gint width, gint height, char **error_out) {
+	GstElement *filter = gst_bin_get_by_name(GST_BIN(p->pipeline), "doubletake-canvas");
+	if (filter == NULL) {
+		dt_set_error(error_out, "pipeline has fixed output dimensions");
+		return 0;
+	}
+	// The Wayland compositor has a separate output constraint. Preserve
+	// frame rate, format and pixel aspect ratio on both filters.
+	GstElement *filters[] = {filter, gst_bin_get_by_name(GST_BIN(p->pipeline), "doubletake-cadence")};
+	for (int i = 0; i < 2 && filters[i] != NULL; i++) {
+		GstCaps *caps = NULL;
+		g_object_get(filters[i], "caps", &caps, NULL);
+		caps = gst_caps_make_writable(caps);
+		gst_caps_set_simple(caps, "width", G_TYPE_INT, width, "height", G_TYPE_INT, height, NULL);
+		g_object_set(filters[i], "caps", caps, NULL);
+		gst_caps_unref(caps);
+		gst_object_unref(filters[i]);
+	}
+	return 1;
+}
+
 static int dt_gst_pipeline_set_frame_rate(DTGstPipeline *p, guint value, char **error_out) {
 	if (p == NULL || p->rate == NULL) {
 		dt_set_error(error_out, "invalid linked-pipeline frame-rate request");
@@ -576,6 +597,12 @@ func linkedEncoderBitrateValue(encoder string, bitrateKbps int) (value uint64, v
 		// x264/x265, VA, NVENC, and Vulkan encoders expose kbit/s.
 		return value, false, nil
 	}
+}
+
+func (p *linkedGStreamerPipeline) setCanvas(width, height int) error {
+	return p.withHandle(func(handle *C.DTGstPipeline, message **C.char) C.int {
+		return C.dt_gst_set_canvas(handle, C.gint(width), C.gint(height), message)
+	})
 }
 
 func (p *linkedGStreamerPipeline) setFrameRate(fps int) error {

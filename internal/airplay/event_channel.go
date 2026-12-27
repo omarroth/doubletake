@@ -287,11 +287,14 @@ func handleEventRequest(request eventRequest, clock *mediaClock, keyFrames chan<
 // Keep event snapshots independent of the RTSP client's setup and pairing state.
 // The event reader can run concurrently with /info and the capture worker.
 type mirrorEvents struct {
-	session *MirrorSession
-	failure error
-	mu      sync.Mutex
-	info    *ReceiverInfo
-	pending map[string]any
+	session                   *MirrorSession
+	failure                   error
+	mu                        sync.Mutex
+	info                      *ReceiverInfo
+	pending                   map[string]any
+	prepared                  bool
+	displayChanged            bool
+	targetWidth, targetHeight int
 }
 
 // SessionDowngradeError reports loss of the media session. A receiver can
@@ -330,6 +333,7 @@ func (e *mirrorEvents) prepare(base *ReceiverInfo) (*ReceiverInfo, error) {
 	info, err := mergedReceiverInfo(base, e.pending, "")
 	if err == nil {
 		e.info = info
+		e.prepared = true
 		e.pending = nil
 	}
 	return info, err
@@ -348,7 +352,7 @@ func (e *mirrorEvents) update(fields map[string]any) error {
 			return errors.New("invalid event display dimensions")
 		}
 	}
-	if e.info == nil {
+	if !e.prepared {
 		if e.pending == nil {
 			e.pending = make(map[string]any)
 		}
@@ -359,6 +363,9 @@ func (e *mirrorEvents) update(fields map[string]any) error {
 			}
 		}
 	} else {
+		if _, ok := fields["displays"]; ok {
+			e.displayChanged = true
+		}
 		e.info = info
 	}
 	return nil

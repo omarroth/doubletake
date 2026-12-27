@@ -946,7 +946,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	}
 
 	keyFrameRequests := make(chan struct{}, 1)
-	events := &mirrorEvents{}
+	events := &mirrorEvents{targetWidth: cfg.TargetWidth, targetHeight: cfg.TargetHeight}
 	connectEvent := func() error {
 		if receiverEventConn != nil {
 			return nil
@@ -1729,6 +1729,10 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 	if err := s.streamFailure(); err != nil {
 		return err
 	}
+	if capture.canvas != nil {
+		capture.canvas.attach(s)
+		defer capture.canvas.detach(s)
+	}
 	var rateReceiverID uint64
 	var transportSampler *videoTransportSampler
 	if capture.rate != nil {
@@ -1770,6 +1774,9 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 				case <-done:
 					return
 				case <-s.keyFrameRequests:
+					if capture.canvas != nil {
+						capture.canvas.refresh(s)
+					}
 					capture.rate.setDisplayFPS(rateReceiverID, s.events.maxFPS())
 					resendConfig.Store(true)
 					if err := capture.RequestKeyFrame(); err != nil {

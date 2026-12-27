@@ -1304,7 +1304,7 @@ func TestWaylandLiveCadenceContinuesAfterSourceStops(t *testing.T) {
 		"!", "identity", "sleep-time=500000",
 		"!", "video/x-raw,format=I420,width=640,height=360,framerate=30/1",
 	}
-	for _, stage := range waylandLiveCadenceStages("I420", 320, 240, 30) {
+	for _, stage := range waylandLiveCadenceStages(encoderResult{rawFormat: "I420"}, 320, 240, 30) {
 		args = appendGstStage(args, stage)
 	}
 	// Receiving ten buffers proves that the live stage generated nine more
