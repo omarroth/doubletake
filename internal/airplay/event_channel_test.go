@@ -260,3 +260,54 @@ func readEventTestResponse(t *testing.T, reader *bufio.Reader, wantCSeq uint64) 
 		t.Fatalf("event response content length = %q", got)
 	}
 }
+
+func TestMirrorDisplayEvents(t *testing.T) {
+	events := &mirrorEvents{}
+	keys := make(chan struct{}, 1)
+	send := func(command map[string]any) error {
+		b, err := plist.Marshal(command, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return handleMirrorEvent(eventRequest{method: "POST", path: "/command", body: b}, nil, keys, time.Time{}, events)
+	}
+	initial := &ReceiverInfo{Displays: []DisplayInfo{{WidthPixels: 1280, HeightPixels: 720}}}
+	display := func(fps int) []any {
+		return []any{map[string]any{"widthPixels": 1920, "heightPixels": 1080, "maxFPS": fps}}
+	}
+	if err := send(map[string]any{"type": "updateDisplayInfo", "displays": display(30)}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := events.prepare(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w, h := info.DisplaySize(); w != 1920 || h != 1080 || events.maxFPS() != 30 || initial.Displays[0].WidthPixels != 1280 {
+		t.Fatalf("bad merged display %+v", info.Displays)
+	}
+	if err := send(map[string]any{"type": "updateInfo", "value": map[string]any{"displays": display(24)}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 1 || events.maxFPS() != 24 {
+		t.Fatal("live update did not refresh frame rate and request keyframe")
+	}
+	if err := send(map[string]any{"type": "updateDisplayInfo", "displays": []any{}}); err == nil || events.maxFPS() != 24 {
+		t.Fatal("invalid display replaced active state")
+	}
+}
+
+func TestSharedDisplayFPS(t *testing.T) {
+	runtime := &fakeCaptureRuntimeController{}
+	c := newVideoRateController(runtime, 8000, 60, nil)
+	a, b := c.attachReceiver(), c.attachReceiver()
+	c.setDisplayFPS(a, 30)
+	c.setDisplayFPS(b, 24)
+	c.setDisplayFPS(a, 60)
+	if c.fps != 24 {
+		t.Fatalf("shared fps %d", c.fps)
+	}
+	c.detachReceiver(b)
+	if c.fps != 60 {
+		t.Fatalf("remaining fps %d", c.fps)
+	}
+}

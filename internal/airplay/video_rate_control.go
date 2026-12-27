@@ -53,6 +53,7 @@ func (sample videoTransportMetrics) hasTransportSample() bool {
 }
 
 type videoReceiverRateState struct {
+	displayFPS         int
 	lastSeen           time.Time
 	availableBps       uint64
 	bytesAcked         uint64
@@ -67,7 +68,8 @@ type videoReceiverRateState struct {
 }
 
 type videoRateController struct {
-	mu sync.Mutex
+	displayLimited bool
+	mu             sync.Mutex
 
 	runtime captureRuntimeController
 	publish func(videoRateState)
@@ -123,6 +125,20 @@ func (c *videoRateController) attachReceiver() uint64 {
 	c.receivers[c.nextID] = &videoReceiverRateState{}
 	c.publishLocked(c.weakestBandwidthLocked(time.Now()))
 	return c.nextID
+}
+
+func (c *videoRateController) setDisplayFPS(id uint64, fps int) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r := c.receivers[id]
+	if r == nil || r.displayFPS == fps {
+		return
+	}
+	r.displayFPS = fps
+	c.recalculateLocked(time.Now())
 }
 
 func (c *videoRateController) detachReceiver(id uint64) {
@@ -282,6 +298,23 @@ func (c *videoRateController) sampleIsCongestedLocked(receiver *videoReceiverRat
 
 func (c *videoRateController) recalculateLocked(now time.Time) {
 	available := c.weakestBandwidthLocked(now)
+	ceiling := c.maxFPS
+	for _, r := range c.receivers {
+		if r.displayFPS > 0 && r.displayFPS < ceiling {
+			ceiling = r.displayFPS
+		}
+	}
+	// A display limit applies immediately even on platforms without TCP metrics.
+	if !c.fpsControlFailed && (c.fps > ceiling || (available == 0 && c.fps < ceiling && c.displayLimited)) {
+		if err := c.runtime.setFrameRate(ceiling); err != nil {
+			c.fpsControlFailed = true
+			log.Printf("[CAPTURE] cannot set display frame rate: %v", err)
+		} else {
+			c.fps = ceiling
+			c.displayLimited = ceiling < c.maxFPS
+			c.resetFPSCandidateLocked()
+		}
+	}
 	if available == 0 {
 		c.recoverySince = time.Time{}
 		c.resetFPSCandidateLocked()
@@ -341,7 +374,7 @@ func (c *videoRateController) recalculateLocked(now time.Time) {
 		}
 	}
 
-	c.updateFPSLocked(appleVideoFrameRate(available, c.maxFPS), now)
+	c.updateFPSLocked(appleVideoFrameRate(available, ceiling), now)
 	c.publishLocked(available)
 }
 
@@ -418,6 +451,7 @@ func (c *videoRateController) updateFPSLocked(target int, now time.Time) {
 	}
 	log.Printf("[CAPTURE] network controller changed video frame rate from %d to %d fps", c.fps, next)
 	c.fps = next
+	c.displayLimited = false
 	c.fpsCandidateSince = now
 }
 

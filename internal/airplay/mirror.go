@@ -426,6 +426,7 @@ type MirrorSession struct {
 	timingProtocol     string
 	mediaClock         *mediaClock
 	keyFrameRequests   <-chan struct{}
+	events             *mirrorEvents
 
 	// Audio
 	audioStream           *AudioStream
@@ -945,6 +946,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	}
 
 	keyFrameRequests := make(chan struct{}, 1)
+	events := &mirrorEvents{}
 	connectEvent := func() error {
 		if receiverEventConn != nil {
 			return nil
@@ -957,7 +959,9 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		}
 		attemptedEventPort = receiverEventPort
 		var err error
-		receiverEventConn, err = c.connectEventChannel(sessionCtx, receiverEventPort, clock, keyFrameRequests)
+		receiverEventConn, err = c.connectEventRequests(sessionCtx, receiverEventPort, func(req eventRequest, received time.Time) error {
+			return handleMirrorEvent(req, clock, keyFrameRequests, received, events)
+		})
 		if err != nil {
 			return fmt.Errorf("connect receiver event channel: %w", err)
 		}
@@ -1016,6 +1020,10 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	prepareVideo := func(info *ReceiverInfo) error {
 		if videoPrepared {
 			return nil
+		}
+		info, updateErr := events.prepare(info)
+		if updateErr != nil {
+			return updateErr
 		}
 		selection, selectionErr := info.selectVideoTarget(cfg.VideoCodec, cfg.AutomaticHEVCAvailable, cfg.TargetWidth, cfg.TargetHeight)
 		if selectionErr != nil {
@@ -1483,6 +1491,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		timingProtocol:        timingProtocol,
 		mediaClock:            clock,
 		keyFrameRequests:      keyFrameRequests,
+		events:                events,
 	}
 
 	// Video and audio use the same negotiated media key holder, independently
@@ -1722,6 +1731,7 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 	if capture.rate != nil {
 		rateReceiverID = capture.rate.attachReceiver()
 		defer capture.rate.detachReceiver(rateReceiverID)
+		capture.rate.setDisplayFPS(rateReceiverID, s.events.maxFPS())
 		transportSampler = newVideoTransportSampler(s.dataConn)
 	}
 	codec := normalizeVideoCodec(s.videoCodec)
@@ -1757,6 +1767,7 @@ func (s *MirrorSession) StreamFrames(ctx context.Context, capture *ScreenCapture
 				case <-done:
 					return
 				case <-s.keyFrameRequests:
+					capture.rate.setDisplayFPS(rateReceiverID, s.events.maxFPS())
 					resendConfig.Store(true)
 					if err := capture.RequestKeyFrame(); err != nil {
 						dbg("[STREAM] receiver requested a keyframe: %v", err)

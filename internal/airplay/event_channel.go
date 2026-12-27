@@ -281,7 +281,72 @@ func readEventLine(reader *bufio.Reader, limit int) (string, int, error) {
 }
 
 func handleEventRequest(request eventRequest, clock *mediaClock, keyFrames chan<- struct{}, receivedAt time.Time) error {
-	if (clock == nil && keyFrames == nil) || request.method != "POST" || request.path != "/command" || len(request.body) == 0 {
+	return handleMirrorEvent(request, clock, keyFrames, receivedAt, nil)
+}
+
+// Keep event snapshots independent of the RTSP client's setup and pairing state.
+// The event reader can run concurrently with /info and the capture worker.
+type mirrorEvents struct {
+	mu      sync.Mutex
+	info    *ReceiverInfo
+	pending map[string]any
+}
+
+func (e *mirrorEvents) prepare(base *ReceiverInfo) (*ReceiverInfo, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	info, err := mergedReceiverInfo(base, e.pending, "")
+	if err == nil {
+		e.info = info
+		e.pending = nil
+	}
+	return info, err
+}
+
+func (e *mirrorEvents) update(fields map[string]any) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	info, err := mergedReceiverInfo(e.info, fields, "")
+	if err != nil {
+		return err
+	}
+	if _, ok := fields["displays"]; ok {
+		w, h := info.DisplaySize()
+		if w <= 0 || h <= 0 || w > 65535 || h > 65535 {
+			return errors.New("invalid event display dimensions")
+		}
+	}
+	if e.info == nil {
+		if e.pending == nil {
+			e.pending = make(map[string]any)
+		}
+		for k, v := range fields {
+			switch k {
+			case "displays", "features", "featuresEx", "receiverHDRCapability":
+				e.pending[k] = v
+			}
+		}
+	} else {
+		e.info = info
+	}
+	return nil
+}
+
+func (e *mirrorEvents) maxFPS() int {
+	if e == nil {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.info != nil && len(e.info.Displays) > 0 {
+		return int(e.info.Displays[0].MaxFPS)
+	}
+	return 0
+}
+
+func handleMirrorEvent(request eventRequest, clock *mediaClock, keyFrames chan<- struct{}, receivedAt time.Time, events *mirrorEvents) error {
+	if (events == nil && clock == nil && keyFrames == nil) || request.method != "POST" || request.path != "/command" || len(request.body) == 0 {
 		return nil
 	}
 	mediaType, _, _ := strings.Cut(request.contentType, ";")
@@ -295,6 +360,28 @@ func handleEventRequest(request eventRequest, clock *mediaClock, keyFrames chan<
 	}
 	commandType, _ := command["type"].(string)
 	switch commandType {
+	case "updateDisplayInfo", "updateInfo":
+		if events == nil {
+			return nil
+		}
+		fields, _ := command["value"].(map[string]any)
+		if commandType == "updateDisplayInfo" {
+			displays, _ := command["displays"].([]any)
+			if len(displays) != 1 {
+				return errors.New("updateDisplayInfo requires one display")
+			}
+			fields = map[string]any{"displays": displays}
+		}
+		if fields == nil {
+			return errors.New("updateInfo omitted value dictionary")
+		}
+		if err := events.update(fields); err != nil {
+			return err
+		}
+		if _, changed := fields["displays"]; !changed {
+			return nil
+		}
+		fallthrough
 	case "forceKeyFrame":
 		select {
 		case keyFrames <- struct{}{}:

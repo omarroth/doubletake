@@ -196,6 +196,7 @@ func (i *ReceiverInfo) RequiredPairingCredential() PairingCredential {
 
 // DisplayInfo describes a receiver display advertised in the /info response.
 type DisplayInfo struct {
+	MaxFPS            plistNumber      `plist:"maxFPS"`
 	Width             plistNumber      `plist:"width"`
 	Height            plistNumber      `plist:"height"`
 	WidthPixels       plistNumber      `plist:"widthPixels"`
@@ -737,21 +738,29 @@ func (c *AirPlayClient) getInfoWithTimeout(timeout time.Duration) (*ReceiverInfo
 // earlier values. The update itself has higher precedence than the initial
 // response and mDNS snapshot.
 func (c *AirPlayClient) applyReceiverInfoUpdate(update map[string]interface{}, server string) (*ReceiverInfo, error) {
+	info, err := mergedReceiverInfo(c.info, update, server)
+	if err == nil {
+		c.info = info
+	}
+	return info, err
+}
+
+func mergedReceiverInfo(base *ReceiverInfo, update map[string]any, server string) (*ReceiverInfo, error) {
 	if update == nil {
-		return c.info, nil
+		return base, nil
 	}
 	body, err := plist.Marshal(update, plist.BinaryFormat)
 	if err != nil {
 		return nil, fmt.Errorf("encode receiver info update: %w", err)
 	}
 	var info ReceiverInfo
-	if c.info != nil {
-		info = *c.info
-		info.FeaturesEx = c.info.FeaturesEx.clone()
-		info.PK = append(plistData(nil), c.info.PK...)
-		info.TXTAirPlay = append([]byte(nil), c.info.TXTAirPlay...)
-		info.Displays = append([]DisplayInfo(nil), c.info.Displays...)
-		info.SupportedAudioFormatsExtended = cloneAudioFormats(c.info.SupportedAudioFormatsExtended)
+	if base != nil {
+		info = *base
+		info.FeaturesEx = base.FeaturesEx.clone()
+		info.PK = append(plistData(nil), base.PK...)
+		info.TXTAirPlay = append([]byte(nil), base.TXTAirPlay...)
+		info.Displays = append([]DisplayInfo(nil), base.Displays...)
+		info.SupportedAudioFormatsExtended = cloneAudioFormats(base.SupportedAudioFormatsExtended)
 	}
 	// howett/plist appends slices and merges maps when decoding into a populated
 	// value. Session-time values are replacements, not additions: in particular,
@@ -797,7 +806,6 @@ func (c *AirPlayClient) applyReceiverInfoUpdate(update map[string]interface{}, s
 	if _, ok := update["isMuted"]; ok {
 		info.InitialMutedKnown = true
 	}
-	c.info = &info
 	return &info, nil
 }
 
