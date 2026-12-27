@@ -528,12 +528,23 @@ func TestInitialAudioSyncHeadStart(t *testing.T) {
 	}
 }
 
+type timedAudioTestConn struct {
+	*audioTestControlConn
+	sent []time.Time
+}
+
+func (c *timedAudioTestConn) WriteTo(b []byte, addr net.Addr) (int, error) {
+	c.sent = append(c.sent, time.Now())
+	return c.audioTestControlConn.WriteTo(b, addr)
+}
+
 func TestFiniteNTPPrerollPreservesFirstPacketDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const latency = 300 * time.Millisecond
 		const offset = 125 * time.Millisecond
 		const spf = 352
-		data, control := &recordingPacketConn{}, newAudioTestControlConn()
+		data := &timedAudioTestConn{audioTestControlConn: newAudioTestControlConn()}
+		control := &timedAudioTestConn{audioTestControlConn: newAudioTestControlConn()}
 		stream := &AudioStream{
 			conn: data, ctrlConn: control, remoteAddr: &netUDPAddrForAudioTest, ctrlAddr: &netUDPAddrForAudioTest,
 			spf: spf, ct: byte(AudioCodecALAC), latencySamples: samplesFor44k1(latency),
@@ -550,30 +561,19 @@ func TestFiniteNTPPrerollPreservesFirstPacketDeadline(t *testing.T) {
 		}
 		capture := &AudioCapture{finite: true, codec: AudioCodecALAC, pcmFrames: source}
 		session := &MirrorSession{timingProtocol: timingProtocolNTP}
-		done := make(chan error, 1)
-		go func() { done <- session.StreamAudio(ctx, capture, stream) }()
-		firstPTS := videoStart.Add(offset)
-		time.Sleep(time.Until(firstPTS.Add(-mediaPreroll)))
-		synctest.Wait()
-		if len(control.packets) != 1 || len(data.packets) != 0 {
-			t.Fatalf("at preroll got %d mappings, %d audio packets", len(control.packets), len(data.packets))
+		if err := session.StreamAudio(ctx, capture, stream); !errors.Is(err, io.EOF) {
+			t.Fatalf("StreamAudio: %v", err)
 		}
+		firstPTS := videoStart.Add(offset)
 		deadline := firstPTS.Add(80 * time.Millisecond)
-		time.Sleep(time.Until(deadline) - time.Nanosecond)
-		synctest.Wait()
-		if len(control.packets) != 2 || len(data.packets) != 0 {
-			t.Fatalf("before deadline got %d mappings, %d audio packets", len(control.packets), len(data.packets))
+		if len(control.sent) != 2 || !control.sent[0].Equal(firstPTS.Add(-mediaPreroll)) || !control.sent[1].Before(deadline) {
+			t.Fatalf("expected mapping at preroll and refresh before audio, got %v", control.sent)
 		}
 		if !bytes.Equal(control.packets[0][1:], control.packets[1][1:]) {
 			t.Fatal("clock refresh changed the first sample mapping")
 		}
-		time.Sleep(time.Nanosecond)
-		synctest.Wait()
-		if len(data.packets) != 1 {
-			t.Fatalf("got %d audio packets at first deadline", len(data.packets))
-		}
-		if err := <-done; !errors.Is(err, io.EOF) {
-			t.Fatalf("StreamAudio: %v", err)
+		if len(data.sent) != 1 || !data.sent[0].Equal(deadline) {
+			t.Fatalf("audio sent at %v, want one packet at %v", data.sent, deadline)
 		}
 	})
 }
