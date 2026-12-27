@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,18 +28,16 @@ func TestMirrorSetupRequestUsesProtocolSpecificTimingFields(t *testing.T) {
 	for _, test := range []struct {
 		name           string
 		protocol       string
-		sourceVersion  string
 		wantTimingPort bool
 		wantTimingPeer bool
 	}{
-		{name: "NTP", protocol: timingProtocolNTP, sourceVersion: airPlaySourceVersion, wantTimingPort: true},
-		{name: "PTP", protocol: timingProtocolPTP, sourceVersion: airPlaySourceVersion, wantTimingPeer: true},
+		{name: "NTP", protocol: timingProtocolNTP, wantTimingPort: true},
+		{name: "PTP", protocol: timingProtocolPTP, wantTimingPeer: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := (mirrorSetupRequest{
 				deviceID:          "00:11:22:33:44:55",
 				sessionUUID:       "session",
-				sourceVersion:     test.sourceVersion,
 				timingProtocol:    test.protocol,
 				timingPort:        6000,
 				timingPeerID:      "peer-id",
@@ -49,8 +48,8 @@ func TestMirrorSetupRequestUsesProtocolSpecificTimingFields(t *testing.T) {
 			if got := request["timingProtocol"]; got != test.protocol {
 				t.Fatalf("timingProtocol = %v, want %q", got, test.protocol)
 			}
-			if got := request["sourceVersion"]; got != test.sourceVersion {
-				t.Fatalf("sourceVersion = %v, want %q", got, test.sourceVersion)
+			if got := request["sourceVersion"]; got != airPlaySourceVersion {
+				t.Fatalf("sourceVersion = %v, want %q", got, airPlaySourceVersion)
 			}
 			_, hasTimingPort := request["timingPort"]
 			if hasTimingPort != test.wantTimingPort {
@@ -128,13 +127,19 @@ func TestModernControlSetupPlistHasNoStreams(t *testing.T) {
 	request := roundTripPlistMap(t, (mirrorSetupRequest{
 		deviceID:          "00:11:22:33:44:55",
 		sessionUUID:       "session",
-		sourceVersion:     airPlaySourceVersion,
 		timingProtocol:    timingProtocolPTP,
 		timingPeerID:      "peer-id",
 		timingPeerAddress: "192.0.2.1",
 		name:              "sender",
 	}).controlPlist())
 
+	qualifier, _ := request["qualifier"].([]any)
+	if request["combinedGetInfoWithControlSetup"] != true || len(qualifier) != 1 || qualifier[0] != "displayCapabilities" {
+		t.Fatalf("missing display qualifier in control SETUP: %v", request)
+	}
+	if request["osName"] != runtime.GOOS || request["model"] != "doubletake" || request["osBuildVersion"] != nil {
+		t.Fatalf("unexpected sender identity: %v", request)
+	}
 	if update, ok := request["updateSessionRequest"].(bool); !ok || update {
 		t.Fatalf("updateSessionRequest = %#v, want explicit false", request["updateSessionRequest"])
 	}

@@ -44,22 +44,8 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	if err != nil {
 		return nil, fmt.Errorf("AirPlay 2 audio /info: %w", err)
 	}
-	var format bufferedAudioFormat
-	var codec AudioCodec
-	if cfg.Buffered {
-		format, err = selectBufferedAudioFormat(info)
-		if err != nil {
-			return nil, err
-		}
-		if !info.supportsPTP() {
-			return nil, errors.New("buffered AirPlay 2 audio requires a receiver that supports PTP")
-		}
-	}
-	if !cfg.Buffered {
-		codec, err = realtimeAudioCodec(info, aacELDEncoderAvailable)
-		if err != nil {
-			return nil, err
-		}
+	if cfg.Buffered && !info.supportsPTP() {
+		return nil, errors.New("buffered AirPlay 2 audio requires a receiver that supports PTP")
 	}
 	if expectedID == "" {
 		expectedID = device.DeviceID
@@ -178,10 +164,9 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 	streamKey := entropy[10:]
 	sessionUUID := generateUUID()
 	uri := fmt.Sprintf("rtsp://%s/%d", net.JoinHostPort(local.IP.String(), fmt.Sprint(local.Port)), sessionID)
-	request := map[string]any{
-		"deviceID": uuidToMAC(client.PairingID), "sessionUUID": sessionUUID,
-		"timingProtocol": timingProtocol, "sourceVersion": airPlaySourceVersion,
-	}
+	request := sessionFields(uuidToMAC(client.PairingID), sessionUUID, pairingClientName(), timingProtocol)
+	request["combinedGetInfoWithControlSetup"] = true
+	request["updateSessionRequest"] = false
 	var localPeers []map[string]any
 	if clock == nil {
 		request["timingPort"] = timing.LocalAddr().(*net.UDPAddr).Port
@@ -192,7 +177,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 			"Addresses": []string{local.IP.String()}, "SupportsClockPortMatchingOverride": false,
 		}
 		request["deviceID"], request["macAddress"] = senderID, senderID
-		request["name"], request["groupUUID"] = pairingClientName(), clock.groupID
+		request["groupUUID"] = clock.groupID
 		request["groupContainsGroupLeader"] = false
 		request["timingPeerInfo"] = timingPeer
 		localPeers = []map[string]any{timingPeer}
@@ -210,6 +195,25 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 			_, _, _ = client.rtspRequest("TEARDOWN", uri, "", nil, nil)
 		}
 	}()
+	// Resolve media formats after authenticated control SETUP. A qualified
+	// response may replace a provisional offer without changing session timing.
+	if update, ok := session["info"].(map[string]any); ok {
+		if updated, updateErr := client.applyReceiverInfoUpdate(update, ""); updateErr == nil {
+			info = updated
+		} else {
+			dbg("[AUDIO] invalid combined receiver info: %v", updateErr)
+		}
+	}
+	var format bufferedAudioFormat
+	var codec AudioCodec
+	if cfg.Buffered {
+		format, err = selectBufferedAudioFormat(info)
+	} else {
+		codec, err = realtimeAudioCodec(info, aacELDEncoderAvailable)
+	}
+	if err != nil {
+		return nil, err
+	}
 	if timingPort := plistInt(session["timingPort"]); clock == nil && timingPort > 0 && timingPort <= 65535 {
 		go sendNTPTimingProbesWithClock(timingCtx, timing, client.sessionPeerHost(), timingPort, nowNTP)
 	}
@@ -251,8 +255,10 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 			return nil, err
 		}
 	}
-	if _, _, err := client.rtspRequest("RECORD", uri, "", nil, nil); err != nil {
-		return nil, fmt.Errorf("AirPlay 2 audio RECORD: %w", err)
+	if skip, _ := session["skipRecord"].(bool); !skip {
+		if _, _, err := client.rtspRequest("RECORD", uri, "", nil, nil); err != nil {
+			return nil, fmt.Errorf("AirPlay 2 audio RECORD: %w", err)
+		}
 	}
 
 	lead := cfg.PlayoutLatency

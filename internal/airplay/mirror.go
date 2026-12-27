@@ -439,7 +439,6 @@ type MirrorSession struct {
 type mirrorSetupRequest struct {
 	deviceID          string
 	sessionUUID       string
-	sourceVersion     string
 	timingProtocol    string
 	timingPort        int
 	timingPeerID      string
@@ -448,17 +447,8 @@ type mirrorSetupRequest struct {
 }
 
 func (r mirrorSetupRequest) sessionPlist() map[string]interface{} {
-	request := map[string]interface{}{
-		"deviceID":                 r.deviceID,
-		"macAddress":               r.deviceID,
-		"sessionUUID":              r.sessionUUID,
-		"sourceVersion":            r.sourceVersion,
-		"isScreenMirroringSession": true,
-		"timingProtocol":           r.timingProtocol,
-		"osBuildVersion":           "13F69",
-		"model":                    "Linux",
-		"name":                     r.name,
-	}
+	request := sessionFields(r.deviceID, r.sessionUUID, r.name, r.timingProtocol)
+	request["isScreenMirroringSession"] = true
 	if r.timingProtocol == timingProtocolNTP {
 		request["timingPort"] = int64(r.timingPort)
 	} else if r.timingProtocol == timingProtocolPTP {
@@ -482,6 +472,7 @@ func (r mirrorSetupRequest) controlPlist() map[string]interface{} {
 	// that ordinary info dictionary under the SETUP response's "info" key before
 	// any media stream is configured.
 	request["combinedGetInfoWithControlSetup"] = true
+	request["qualifier"] = []string{"displayCapabilities"}
 	return request
 }
 
@@ -677,7 +668,6 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	clientDeviceID := uuidToMAC(c.sessionID)
 	senderName := pairingClientName()
 	policy := sessionCompatibility(c.info, c.encrypted)
-	sourceVersion := airPlaySourceVersion
 	var clock *mediaClock
 	if timingProtocol == timingProtocolPTP {
 		clock = &mediaClock{}
@@ -685,7 +675,6 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 	setupRequest := mirrorSetupRequest{
 		deviceID:       clientDeviceID,
 		sessionUUID:    sessionUUID,
-		sourceVersion:  sourceVersion,
 		timingProtocol: timingProtocol,
 		name:           senderName,
 	}
@@ -698,7 +687,7 @@ func (c *AirPlayClient) setupMirrorSessionAttempt(ctx context.Context, cfg Strea
 		setupRequest.timingPeerAddress = localAddress
 		dbg("[PTP] local timing peer: id=%s address=%s", setupRequest.timingPeerID, localAddress)
 	}
-	dbg("[SETUP] timing protocol: %s (sourceVersion=%s)", timingProtocol, sourceVersion)
+	dbg("[SETUP] timing protocol: %s (sourceVersion=%s)", timingProtocol, airPlaySourceVersion)
 
 	// Determine stream encryption key
 	encKey := c.fpKey

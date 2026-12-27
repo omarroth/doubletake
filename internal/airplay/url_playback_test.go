@@ -20,14 +20,14 @@ import (
 
 func TestReceiverURLPlayback(t *testing.T) {
 	for _, tc := range []struct {
-		name, file string
-		v2         bool
-		control    bool
+		name, file          string
+		v2                  bool
+		control, skipRecord bool
 	}{
-		{"Video V2 HLS", "/video.m3u8?token=a%2Bb", true, false},
-		{"legacy endpoint over HAP", "/video.mp4", false, false},
-		{"Video V2 controls", "/video.m3u8", true, true},
-		{"legacy controls", "/video.mp4", false, true},
+		{"Video V2 HLS", "/video.m3u8?token=a%2Bb", true, false, false},
+		{"legacy endpoint over HAP", "/video.mp4", false, false, false},
+		{"Video V2 controls", "/video.m3u8", true, true, true},
+		{"legacy controls", "/video.mp4", false, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fetched := make(chan string, 1)
@@ -61,7 +61,7 @@ func TestReceiverURLPlayback(t *testing.T) {
 				conn, err := server.listener.Accept()
 				if err == nil {
 					defer conn.Close()
-					err = serveURLPlaybackFixture(ctx, server, conn, event, tc.v2, media.URL+tc.file, receiverPaused)
+					err = serveURLPlaybackFixture(ctx, server, conn, event, tc.v2, tc.skipRecord, media.URL+tc.file, receiverPaused)
 				}
 				done <- err
 			}()
@@ -141,7 +141,7 @@ func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- Playback
 	}
 }
 
-func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn net.Conn, eventListener net.Listener, v2 bool, source string, receiverPaused chan struct{}) error {
+func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn net.Conn, eventListener net.Listener, v2, skipRecord bool, source string, receiverPaused chan struct{}) error {
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	pairing, err := newReceiverPairingState(receiverPairingConfig{
 		identifier: server.identifier, privateKey: server.privateKey, controllers: server.controllers,
@@ -176,22 +176,9 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			continue
 		}
 
-		response := receiverOK(nil, "")
-		switch {
-		case req.method == "SETUP" && stage == 0:
-			var root map[string]any
-			if _, err := plist.Unmarshal(req.body, &root); err != nil {
-				return err
-			}
-			if root["timingProtocol"] != "NTP" || plistInt(root["timingPort"]) == 0 || root["streams"] != nil {
-				return fmt.Errorf("invalid URL playback root SETUP %v", root)
-			}
-			response.body, err = plist.Marshal(map[string]any{"eventPort": eventListener.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
-			response.headers = map[string]string{"Session": "url-playback-test"}
-			stage++
-		case req.method == "RECORD" && stage == 1:
+		if stage == 1 {
 			if req.headers["session"] != "url-playback-test" {
-				return errors.New("RECORD omitted the URL playback session")
+				return errors.New("request omitted the URL playback session")
 			}
 			eventConn, err := eventListener.Accept()
 			if err != nil {
@@ -207,6 +194,24 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			if err != nil {
 				return err
 			}
+			if skipRecord {
+				stage++
+			}
+		}
+		response := receiverOK(nil, "")
+		switch {
+		case req.method == "SETUP" && stage == 0:
+			var root map[string]any
+			if _, err := plist.Unmarshal(req.body, &root); err != nil {
+				return err
+			}
+			if root["timingProtocol"] != "NTP" || plistInt(root["timingPort"]) == 0 || root["streams"] != nil {
+				return fmt.Errorf("invalid URL playback root SETUP %v", root)
+			}
+			response.body, err = plist.Marshal(map[string]any{"skipRecord": skipRecord, "eventPort": eventListener.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
+			response.headers = map[string]string{"Session": "url-playback-test"}
+			stage++
+		case req.method == "RECORD" && stage == 1:
 			stage++
 		case req.method == "SETUP" && v2 && stage == 2:
 			var descriptor struct {

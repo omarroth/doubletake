@@ -277,7 +277,7 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 		}
 		if req.method == "GET" && req.uri == "/info" {
 			info := server.info(false)
-			info["supportedAudioFormatsExtended"] = map[string][]uint64{"bufferStream": {21, 72}}
+			info["supportedAudioFormatsExtended"] = map[string][]uint64{"bufferStream": {72}}
 			body, err := plist.Marshal(info, plist.BinaryFormat)
 			if err != nil {
 				return nil, err
@@ -305,20 +305,7 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 				return nil, err
 			}
 		}
-		response := receiverOK(nil, "")
-		switch {
-		case stage == 0 && req.method == "SETUP":
-			if body["sourceVersion"] != airPlaySourceVersion {
-				return nil, errors.New("missing or incorrect buffered audio sourceVersion")
-			}
-			peer, _ := body["timingPeerInfo"].(map[string]any)
-			clockID = plistUint64(peer["ClockID"])
-			if body["asyncPTPClockConfig"] != true || body["timingProtocol"] != "PTP" || clockID == 0 || body["streams"] != nil {
-				return nil, errors.New("invalid buffered session SETUP")
-			}
-			response.body, err = plist.Marshal(map[string]any{"asyncPTPClockConfig": true, "eventPort": events.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
-			stage++
-		case stage == 1 && req.method == "RECORD":
+		if stage == 1 && req.method == "SETUP" {
 			conn, err := events.Accept()
 			if err != nil {
 				return nil, err
@@ -344,6 +331,23 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 					eventResult <- sendURLPlaybackFixtureEvent(event, map[string]any{"type": "sendMediaRemoteCommand", "value": "play"}, false)
 				}
 			}()
+			stage++
+		}
+		response := receiverOK(nil, "")
+		switch {
+		case stage == 0 && req.method == "SETUP":
+			if body["sourceVersion"] != airPlaySourceVersion || body["combinedGetInfoWithControlSetup"] != true {
+				return nil, errors.New("missing or incorrect buffered audio sourceVersion")
+			}
+			peer, _ := body["timingPeerInfo"].(map[string]any)
+			clockID = plistUint64(peer["ClockID"])
+			if body["asyncPTPClockConfig"] != true || body["timingProtocol"] != "PTP" || clockID == 0 || body["streams"] != nil {
+				return nil, errors.New("invalid buffered session SETUP")
+			}
+			response.body, err = plist.Marshal(map[string]any{
+				"asyncPTPClockConfig": true, "eventPort": events.Addr().(*net.TCPAddr).Port, "skipRecord": true,
+				"info": map[string]any{"supportedAudioFormatsExtended": map[string][]uint64{"bufferStream": {21, 72}}},
+			}, plist.BinaryFormat)
 			stage++
 		case stage == 2 && req.method == "SETUP":
 			streams, _ := body["streams"].([]any)

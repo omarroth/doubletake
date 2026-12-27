@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +30,23 @@ const (
 	airPlaySourceVersion = "1015.8.1"
 	airPlayUserAgent     = "AirPlay/" + airPlaySourceVersion
 )
+
+// The control session identifies the sender independently of the media
+// streams that follow it. Use the host OS and avoid inventing an OS build.
+func sessionFields(deviceID, uuid, name, timing string) map[string]any {
+	return map[string]any{
+		"deviceID": deviceID, "macAddress": deviceID,
+		"sessionUUID": uuid, "sourceVersion": airPlaySourceVersion,
+		"name": name, "osName": runtime.GOOS, "model": "doubletake",
+		"timingProtocol": timing,
+	}
+}
+
+type controlSetupResponse struct {
+	EventPort  int  `plist:"eventPort"`
+	TimingPort int  `plist:"timingPort"`
+	SkipRecord bool `plist:"skipRecord"`
+}
 
 // ReceiverInfo contains the capabilities returned by GET /info.
 type ReceiverInfo struct {

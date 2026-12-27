@@ -20,6 +20,11 @@ import (
 )
 
 func TestAppleTVRemoteRoundTrip(t *testing.T) {
+	t.Run("record", func(t *testing.T) { testRemoteSession(t, false) })
+	t.Run("skipRecord", func(t *testing.T) { testRemoteSession(t, true) })
+}
+
+func testRemoteSession(t *testing.T, skipRecord bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	server, err := NewReceiverServer(ReceiverConfig{
@@ -43,7 +48,7 @@ func TestAppleTVRemoteRoundTrip(t *testing.T) {
 		for range 4 {
 			conn, err := server.listener.Accept()
 			if err == nil {
-				err = serveTestAppleTVRemote(server, conn, event, data, feedback, dataDone)
+				err = serveTestAppleTVRemote(server, conn, event, data, feedback, dataDone, skipRecord)
 			}
 			if err != nil {
 				serverDone <- err
@@ -108,7 +113,7 @@ func remoteTestListener(t *testing.T) *net.TCPListener {
 	return listener
 }
 
-func serveTestAppleTVRemote(server *ReceiverServer, conn net.Conn, event, data *net.TCPListener, feedback chan<- struct{}, dataDone chan<- error) error {
+func serveTestAppleTVRemote(server *ReceiverServer, conn net.Conn, event, data *net.TCPListener, feedback chan<- struct{}, dataDone chan<- error, skipRecord bool) error {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	pairing, err := newReceiverPairingState(receiverPairingConfig{
@@ -141,6 +146,19 @@ func serveTestAppleTVRemote(server *ReceiverServer, conn net.Conn, event, data *
 			continue
 		}
 
+		if stage == 1 {
+			if request.headers["session"] != "remote-test" {
+				return errors.New("missing remote session header")
+			}
+			eventConn, err := event.Accept()
+			if err != nil {
+				return err
+			}
+			defer eventConn.Close()
+			if skipRecord {
+				stage++
+			}
+		}
 		response := receiverOK(nil, "")
 		switch {
 		case request.method == "SETUP" && stage == 0:
@@ -152,18 +170,10 @@ func serveTestAppleTVRemote(server *ReceiverServer, conn net.Conn, event, data *
 			if root["isRemoteControlOnly"] != true || root["timingProtocol"] != "None" || root["streams"] != nil {
 				return fmt.Errorf("unexpected remote root SETUP %v", root)
 			}
-			response.body, err = plist.Marshal(map[string]any{"eventPort": event.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
+			response.body, err = plist.Marshal(map[string]any{"skipRecord": skipRecord, "eventPort": event.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
 			response.headers = map[string]string{"Session": "remote-test;timeout=30"}
 			stage++
 		case request.method == "RECORD" && stage == 1:
-			if request.headers["session"] != "remote-test" {
-				return errors.New("RECORD omitted the remote session header")
-			}
-			eventConn, err := event.Accept()
-			if err != nil {
-				return err
-			}
-			defer eventConn.Close()
 			stage++
 		case request.method == "SETUP" && stage == 2:
 			var body struct {

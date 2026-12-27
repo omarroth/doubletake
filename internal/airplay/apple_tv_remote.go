@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,15 +162,10 @@ func (r *AppleTVRemote) setup(ctx context.Context) error {
 		"Active-Remote": strconv.FormatUint(uint64(binary.BigEndian.Uint32(entropy[12:16])), 10),
 	}
 	id := uuidToMAC(r.client.PairingID)
-	var session struct {
-		EventPort int `plist:"eventPort"`
-	}
-	err := r.setupRequest(map[string]any{
-		"isRemoteControlOnly": true, "timingProtocol": "None",
-		"name": pairingClientName(), "osName": runtime.GOOS, "model": "doubletake",
-		"sourceVersion": airPlaySourceVersion, "sessionUUID": remoteUUID(),
-		"deviceID": id, "macAddress": id,
-	}, &session)
+	var session controlSetupResponse
+	request := sessionFields(id, remoteUUID(), pairingClientName(), "None")
+	request["isRemoteControlOnly"] = true
+	err := r.setupRequest(request, &session)
 	if err != nil {
 		return fmt.Errorf("remote session SETUP: %w", err)
 	}
@@ -182,8 +176,10 @@ func (r *AppleTVRemote) setup(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := r.request("RECORD", r.uri); err != nil {
-		return fmt.Errorf("remote RECORD: %w", err)
+	if !session.SkipRecord {
+		if err := r.request("RECORD", r.uri); err != nil {
+			return fmt.Errorf("remote RECORD: %w", err)
+		}
 	}
 
 	var seedBytes [8]byte

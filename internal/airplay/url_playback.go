@@ -116,6 +116,7 @@ type urlPlayback struct {
 	controls         <-chan PlaybackControl
 	receiverControls chan PlaybackControl
 	queueHeaders     map[string]string
+	skipRecord       bool
 	paused           bool
 }
 
@@ -137,18 +138,14 @@ func (p *urlPlayback) setup(ctx context.Context, portMin, portMax int) error {
 	peer := p.client.conn.RemoteAddr().(*net.TCPAddr)
 	go respondToNTPTiming(ctx, p.timing, func() uint64 { return wallNTPTimestamp(time.Now()) }, peer.IP)
 	id := uuidToMAC(p.client.PairingID)
-	var session struct {
-		EventPort  int `plist:"eventPort"`
-		TimingPort int `plist:"timingPort"`
-	}
-	err = p.setupStreams(map[string]any{
-		"deviceID": id, "macAddress": id, "name": pairingClientName(),
-		"sessionUUID": p.uuid, "sourceVersion": airPlaySourceVersion,
-		"timingProtocol": timingProtocolNTP, "timingPort": p.timing.LocalAddr().(*net.UDPAddr).Port,
-	}, &session)
+	var session controlSetupResponse
+	request := sessionFields(id, p.uuid, pairingClientName(), timingProtocolNTP)
+	request["timingPort"] = p.timing.LocalAddr().(*net.UDPAddr).Port
+	err = p.setupStreams(request, &session)
 	if err != nil {
 		return fmt.Errorf("URL playback session SETUP: %w", err)
 	}
+	p.skipRecord = session.SkipRecord
 	p.cleanupMethod, p.cleanupURI = "TEARDOWN", p.uri
 
 	if session.TimingPort > 0 && session.TimingPort <= 65535 {
@@ -183,6 +180,14 @@ func (p *urlPlayback) setupStreams(body map[string]any, response any) error {
 	return err
 }
 
+func (p *urlPlayback) record() error {
+	if p.skipRecord {
+		return nil
+	}
+	_, _, err := p.client.rtspRequest("RECORD", p.uri, "", nil, p.headers)
+	return err
+}
+
 func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 	if p.client.info.DeviceID == "" {
 		return errors.New("receiver did not provide a device ID for URL playback")
@@ -192,7 +197,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 	eventClosed := make(chan error, 1)
 	go func() { eventClosed <- serveEventRequests(ctx, p.event, events.receive) }()
 
-	if _, _, err := p.client.rtspRequest("RECORD", p.uri, "", nil, p.headers); err != nil {
+	if err := p.record(); err != nil {
 		return fmt.Errorf("URL playback RECORD: %w", err)
 	}
 	var reply struct {
@@ -378,7 +383,7 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	if p.event != nil {
 		events := urlPlaybackEvents{controls: p.receiverControls}
 		go func() { _ = serveEventRequests(ctx, p.event, events.receive) }()
-		if _, _, err := p.client.rtspRequest("RECORD", p.uri, "", nil, p.headers); err != nil {
+		if err := p.record(); err != nil {
 			return fmt.Errorf("URL playback RECORD: %w", err)
 		}
 	}
