@@ -606,3 +606,114 @@ func TestReceiverMediaRemoteScan(t *testing.T) {
 	legacy("plrs")
 	check(playbackRewind, playbackRewind, playbackRewind, playbackEndRewind)
 }
+
+func TestReceiverURLPlaybackMediaEvents(t *testing.T) {
+	client, peer := net.Pipe()
+	defer client.Close()
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	channel, err := newEventChannel(client, true, secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver := newTestReceiverEventChannel(t, peer, secret)
+	reader := bufio.NewReader(receiver)
+	events := urlPlaybackEvents{sessionID: "session", itemID: "current", ready: make(chan struct{}), end: make(chan error, 1)}
+	events.streamID.Store(21)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveEventRequests(ctx, channel, events.receive) }()
+
+	var seq uint64
+	send := func(route string, body map[string]any, format int) {
+		t.Helper()
+		seq++
+		data, err := plist.Marshal(body, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mime := "application/x-apple-plist"
+		if format == plist.XMLFormat {
+			mime = "text/x-apple-plist+xml"
+		}
+		header := fmt.Sprintf("POST /event RTSP/1.0\r\nCSeq: %d\r\n%s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", seq, route, mime, len(data))
+		if _, err := receiver.Write(append([]byte(header), data...)); err != nil {
+			t.Fatal(err)
+		}
+		readEventTestResponse(t, reader, seq)
+	}
+	const route = "X-Apple-StreamID: 21"
+	end := map[string]any{"type": "itemPlayedToEnd", "uuid": "CURRENT"}
+	send("X-Apple-StreamID: 22", end, plist.BinaryFormat)
+	send("X-Apple-Session-ID: other", end, plist.XMLFormat)
+	send(route, map[string]any{"type": "itemPlayedToEnd", "uuid": "previous"}, plist.BinaryFormat)
+	send(route, map[string]any{"type": "playbackState", "state": "loading"}, plist.XMLFormat)
+	select {
+	case <-events.ready:
+		t.Fatal("loading signaled playback start")
+	case <-events.end:
+		t.Fatal("unrelated event ended playback")
+	default:
+	}
+	send(route, map[string]any{"type": "playbackState", "state": "playing", "uuid": "current"}, plist.XMLFormat)
+	select {
+	case <-events.ready:
+	default:
+		t.Fatal("missing playback start")
+	}
+	send(route, end, plist.BinaryFormat)
+	select {
+	case err := <-events.end:
+		if err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("missing item completion")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReceiverURLPlaybackTerminalEvents(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		event map[string]any
+		want  string
+	}{
+		{"foreign current item", map[string]any{"type": "notification", "name": "itemPlayedToEnd", "itemCurrent": map[string]any{"uuid": "other"}}, "ignore"},
+		{"current item", map[string]any{"type": "notification", "name": "itemPlayedToEnd", "itemCurrent": map[string]any{"uuid": "active"}}, ""},
+		{"legacy completion", map[string]any{"type": "playbackState", "state": "stopped", "reason": "ended"}, ""},
+		{"failed startup", map[string]any{"type": "playbackState", "name": "stopped", "error": map[string]any{"code": -11800}}, "-11800"},
+		{"failed completion", map[string]any{"type": "itemPlayedToEnd", "params": map[string]any{"error": map[string]any{"code": -1009}}}, "-1009"},
+		{"individual response", map[string]any{"kind": "response", "type": "playbackState", "name": "stopped", "error": map[string]any{"code": -1}}, "ignore"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := urlPlaybackEvents{itemID: "active", ready: make(chan struct{}), end: make(chan error, 1)}
+			data, err := plist.Marshal(tc.event, plist.BinaryFormat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := plist.Marshal(map[string]any{"params": map[string]any{"data": data}}, plist.BinaryFormat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := events.receive(eventRequest{method: "POST", path: "/command", body: body}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case result := <-events.end:
+				if tc.want == "ignore" || tc.want == "" && result != nil || tc.want != "" && (result == nil || !strings.Contains(result.Error(), tc.want)) {
+					t.Fatalf("got %v, want %q", result, tc.want)
+				}
+			default:
+				if tc.want != "ignore" {
+					t.Fatal("missing terminal event")
+				}
+			}
+		})
+	}
+}

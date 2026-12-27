@@ -190,6 +190,8 @@ type eventRequest struct {
 	path        string
 	cseq        uint64
 	contentType string
+	streamID    string
+	sessionID   string
 	bodyLength  int
 	body        []byte
 }
@@ -237,6 +239,10 @@ func readEventRequest(reader *bufio.Reader) (eventRequest, error) {
 				return eventRequest{}, fmt.Errorf("invalid event CSeq %q", value)
 			}
 			hasCSeq = true
+		case "x-apple-streamid":
+			request.streamID = value
+		case "x-apple-session-id":
+			request.sessionID = value
 		case "content-type":
 			request.contentType = value
 		}

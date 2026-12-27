@@ -8,7 +8,9 @@ import (
 	"net"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"howett.net/plist"
@@ -191,7 +193,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 		return errors.New("receiver did not provide a device ID for URL playback")
 	}
 	itemID := remoteUUID()
-	events := urlPlaybackEvents{itemID: itemID, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
+	events := urlPlaybackEvents{sessionID: p.uuid, itemID: itemID, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
 	eventClosed := make(chan error, 1)
 	go func() { eventClosed <- serveEventRequests(ctx, p.event, events.receive) }()
 
@@ -215,6 +217,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 	if len(reply.Streams) != 1 || reply.Streams[0].ID == 0 {
 		return errors.New("receiver did not return a URL playback stream ID")
 	}
+	events.streamID.Store(reply.Streams[0].ID)
 	p.queueHeaders = withHeader(p.headers, "X-Apple-StreamID", fmt.Sprint(reply.Streams[0].ID))
 	item := map[string]any{"uuid": itemID, "Content-Location": source, "mediaType": p.media}
 	if p.media == "streaming" {
@@ -301,12 +304,14 @@ func (p *urlPlayback) feedback() error {
 }
 
 type urlPlaybackEvents struct {
-	itemID   string
-	ready    chan struct{}
-	end      chan error
-	started  bool
-	controls chan<- PlaybackControl
-	remote   playbackRemote
+	sessionID string
+	streamID  atomic.Uint64 // SETUP assigns this after the event reader starts.
+	itemID    string
+	ready     chan struct{}
+	end       chan error
+	started   bool
+	controls  chan<- PlaybackControl
+	remote    playbackRemote
 }
 
 func decodePlaybackEvent(request eventRequest) (map[string]any, error) {
@@ -329,37 +334,72 @@ func decodePlaybackEvent(request eventRequest) (map[string]any, error) {
 }
 
 func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) error {
-	command, err := decodePlaybackEvent(request)
-	if err != nil {
-		return err
-	}
-	if handled, err := handleMediaSessionEvent(command, events.finish); handled {
-		return err
-	}
-	if command["type"] == "sendMediaRemoteCommand" {
-		events.remote.receive(command, events.controls, true)
+	if request.sessionID != "" && !strings.EqualFold(request.sessionID, events.sessionID) {
 		return nil
 	}
-	if events.ready == nil {
-		return nil
+	if request.streamID != "" {
+		if id := events.streamID.Load(); id != 0 && request.streamID != strconv.FormatUint(id, 10) {
+			return nil
+		}
 	}
+
+	var command map[string]any
+	if request.method == "POST" && request.path == "/event" {
+		// Media control events arrive directly as XML or binary plists.
+		if _, err := plist.Unmarshal(request.body, &command); err != nil {
+			return err
+		}
+	} else {
+		var err error
+		command, err = decodePlaybackEvent(request)
+		if err != nil {
+			return err
+		}
+		if handled, err := handleMediaSessionEvent(command, events.finish); handled {
+			return err
+		}
+		if command["type"] == "sendMediaRemoteCommand" {
+			events.remote.receive(command, events.controls, true)
+			return nil
+		}
+	}
+	if events.ready != nil && command["kind"] != "response" {
+		events.playbackEvent(command)
+	}
+	return nil
+}
+
+// Apple's media control bridge flattens V2 item.uuid (or itemCurrent.uuid)
+// to uuid, playbackState.name to state, and notification.name to type.
+func (events *urlPlaybackEvents) playbackEvent(command map[string]any) {
 	params, _ := command["params"].(map[string]any)
-	item, ok := command["item"].(map[string]any)
-	if !ok {
-		item, _ = params["item"].(map[string]any)
+	for _, fields := range []map[string]any{command, params} {
+		item, _ := fields["item"].(map[string]any)
+		if item == nil {
+			item, _ = fields["itemCurrent"].(map[string]any)
+		}
+		for _, source := range []map[string]any{item, fields} {
+			if id, _ := source["uuid"].(string); id != "" && !strings.EqualFold(id, events.itemID) {
+				return
+			}
+		}
 	}
-	if id, _ := item["uuid"].(string); id != "" && !strings.EqualFold(id, events.itemID) {
-		return nil
+
+	kind, _ := command["type"].(string)
+	name, _ := command["name"].(string)
+	if kind == "itemPlayedToEnd" || (kind == "notification" && name == "itemPlayedToEnd") {
+		events.finish(playbackStopError(command, params))
+		return
 	}
-	if command["type"] == "notification" && command["name"] == "itemPlayedToEnd" {
-		events.finish(nil)
+	if kind != "playbackState" {
+		return
 	}
-	if command["type"] != "playbackState" {
-		return nil
-	}
-	state, _ := params["playbackState"].(string)
+	state, _ := command["state"].(string)
 	if state == "" {
-		state, _ = command["name"].(string)
+		state, _ = params["playbackState"].(string)
+	}
+	if state == "" {
+		state = name
 	}
 	switch state {
 	case "playing", "paused":
@@ -372,10 +412,23 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 		if reason == "" {
 			reason, _ = params["reason"].(string)
 		}
-		if reason == "ended" || (reason == "" && events.started) {
+		if err := playbackStopError(command, params); err != nil {
+			events.finish(err)
+		} else if reason == "ended" || (reason == "" && events.started) {
 			events.finish(nil)
 		} else if reason != "" {
 			events.finish(fmt.Errorf("receiver stopped URL playback: %s", reason))
+		}
+	}
+}
+
+// Only terminal events turn the receiver's error.code into a session failure.
+// An error in a response to an individual command need not end playback.
+func playbackStopError(command, params map[string]any) error {
+	for _, fields := range []map[string]any{command, params} {
+		details, _ := fields["error"].(map[string]any)
+		if code := int32(plistInt(details["code"])); code != 0 {
+			return fmt.Errorf("receiver stopped URL playback with error code %d", code)
 		}
 	}
 	return nil
@@ -391,7 +444,7 @@ func (events *urlPlaybackEvents) finish(err error) {
 func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	var end <-chan error
 	if p.event != nil {
-		events := urlPlaybackEvents{itemID: p.uuid, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
+		events := urlPlaybackEvents{sessionID: p.uuid, itemID: p.uuid, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
 		end = events.end
 		go func() { _ = serveEventRequests(ctx, p.event, events.receive) }()
 		if err := p.record(); err != nil {
