@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -162,10 +163,11 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 	var itemID string
 	commands := []string{"insertPlayQueueItem", "setProperty", "setRate"}
 	if receiverPaused != nil {
-		commands = append(commands, "setRate", "setRate", "seek", "stop")
+		commands = append(commands, "seek", "setRate", "setRate", "seek", "stop")
 	}
 	stage, commandIndex, polls := 0, 0, 0
 	var rate float64
+	var skippedBack bool
 	for {
 		req, err := readReceiverRequest(state.reader)
 		if err != nil {
@@ -276,18 +278,22 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 				if err := startURLPlaybackFixtureEvents(event, itemID, receiverPaused != nil, downgrade); err != nil {
 					return err
 				}
-			case 3, 4:
-				want := float64(commandIndex - 3)
+			case 4, 5:
+				want := float64(commandIndex - 4)
 				if got, _ := plistNumericValue(command["rate"]); got != want {
 					return fmt.Errorf("rate command = %v, want %g", command, want)
 				}
 				rate = want
-				if commandIndex == 3 {
+				if commandIndex == 4 {
 					close(receiverPaused)
 				}
-			case 5:
+			case 3, 6:
+				wantTicks := 425000 // local +10 seconds
+				if commandIndex == 3 {
+					wantTicks = 152500 // 12.25s precedes the seekable window
+				} // receiver absolute seek
 				stamp, _ := command["time"].(map[string]any)
-				if command["kind"] != "request" || plistInt(stamp["value"]) != 425000 ||
+				if command["kind"] != "request" || plistInt(stamp["value"]) != wantTicks ||
 					plistInt(stamp["timescale"]) != 10000 || plistInt(stamp["flags"]) != 1 {
 					return fmt.Errorf("invalid Video V2 seek %v", command)
 				}
@@ -312,7 +318,9 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 				}
 			}
 			stage++
-		case req.method == "POST" && req.uri == "/rate?value=0.000000" && !v2 && receiverPaused != nil && stage == 4:
+		case req.method == "POST" && req.uri == "/scrub?position=27.250000" && !v2 && stage == 4 && !skippedBack:
+			skippedBack = true
+		case req.method == "POST" && req.uri == "/rate?value=0.000000" && !v2 && receiverPaused != nil && stage == 4 && skippedBack:
 			rate = 0
 			stage++
 			close(receiverPaused)
@@ -331,6 +339,10 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			info := map[string]any{"position": 32.5, "duration": 60.0, "rate": rate}
 			if v2 {
 				delete(info, "position")
+				info["seekableTimeRanges"] = []any{map[string]any{
+					"startCMTime":    map[string]any{"value": 1525, "timescale": 100, "flags": 1},
+					"durationCMTime": map[string]any{"value": 40, "timescale": 1, "flags": 1},
+				}}
 				info["positionCMTime"] = map[string]any{"value": 325, "timescale": 10, "flags": 1}
 			}
 			response.body, err = plist.Marshal(info, plist.XMLFormat)
@@ -384,6 +396,17 @@ func startURLPlaybackFixtureEvents(event *receiverHAPStream, itemID string, cont
 	}
 	command := map[string]any{"type": "notification", "name": "itemPlayedToEnd", "item": map[string]any{"uuid": itemID}}
 	if control {
+		// Require the reverse event to be acknowledged before the receiver
+		// releases the outstanding rate response on the control connection.
+		seek := map[string]any{"type": "sendMediaRemoteCommand", "modernMediaRemoteCommand": "18",
+			"params": map[string]any{"kMRMediaRemoteOptionSkipInterval": 5.25}}
+		if itemID != "" {
+			seek["modernMediaRemoteCommand"] = "24"
+			seek["params"] = map[string]any{"kMRMediaRemoteOptionPlaybackPosition": 12.25}
+		}
+		if err := sendURLPlaybackFixtureEvent(event, seek, itemID != ""); err != nil {
+			return err
+		}
 		if itemID != "" {
 			playing := map[string]any{"type": "playbackState", "name": "playing", "item": map[string]any{"uuid": itemID}}
 			if err := sendURLPlaybackFixtureEvent(event, playing, true); err != nil {
@@ -418,4 +441,105 @@ func sendURLPlaybackFixtureEvent(event *receiverHAPStream, command map[string]an
 		return fmt.Errorf("event acknowledgement = %q, %v", line, err)
 	}
 	return nil
+}
+
+func TestReceiverMediaRemoteSeek(t *testing.T) {
+	for _, tc := range []struct {
+		modern, legacy string
+		params         map[string]any
+		action         PlaybackAction
+		by, to         time.Duration
+	}{
+		{"", "dpau", nil, playbackPause, 0, 0},
+		{"", "skpf", nil, PlaybackSeek, 10 * time.Second, 0},
+		{"", "skpb", nil, PlaybackSeek, -10 * time.Second, 0},
+		{"17", "skpb", map[string]any{"kMRMediaRemoteOptionSkipInterval": 2.5}, PlaybackSeek, 2500 * time.Millisecond, 0},
+		{"24", "play", map[string]any{"kMRMediaRemoteOptionPlaybackPosition": 0}, PlaybackSeekTo, 0, 0},
+		{"", "spos", map[string]any{"kMRMediaRemoteOptionPlaybackPosition": 42}, PlaybackSeekTo, 0, 42 * time.Second},
+		{"24", "", nil, 0, 0, 0},
+		{"999", "play", nil, 0, 0, 0},
+	} {
+		cmd := map[string]any{"modernMediaRemoteCommand": tc.modern, "value": tc.legacy, "params": tc.params}
+		got := mediaRemoteControl(cmd)
+		if got.Action != tc.action || got.SeekBy != tc.by || got.SeekTo != tc.to {
+			t.Errorf("%v gave %+v", cmd, got)
+		}
+	}
+	for _, value := range []any{-1, math.Inf(1), math.NaN(), "10", 1e17} {
+		cmd := map[string]any{"modernMediaRemoteCommand": "18", "params": map[string]any{"kMRMediaRemoteOptionSkipInterval": value}}
+		if got := mediaRemoteControl(cmd); got.Action != 0 {
+			t.Errorf("accepted invalid skip interval %v", value)
+		}
+	}
+	controls := make(chan PlaybackControl, 1)
+	receivePlaybackMediaRemote(map[string]any{"value": "skpf"}, controls, false)
+	if len(controls) != 0 {
+		t.Fatal("sent seek to non-seekable buffered audio")
+	}
+}
+
+func TestReceiverPreventsPlayback(t *testing.T) {
+	command := map[string]any{"type": "sendMediaRemoteCommand", "value": "pbpr"}
+	body, err := plist.Marshal(command, plist.BinaryFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := eventRequest{method: "POST", path: "/command", body: body}
+	events := &mirrorEvents{}
+	if err := handleMirrorEvent(req, nil, nil, time.Now(), events); err != nil {
+		t.Fatal(err)
+	}
+	if err := events.activate(&MirrorSession{}); !errors.Is(err, ErrPlaybackPrevented) {
+		t.Fatalf("mirror activation: %v", err)
+	}
+	urlEvents := urlPlaybackEvents{end: make(chan error, 1)}
+	if err := urlEvents.receive(req, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-urlEvents.end:
+		if !errors.Is(err, ErrPlaybackPrevented) {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("URL playback kept running")
+	}
+	for _, other := range []map[string]any{
+		{"type": "sendMediaRemoteCommand", "value": "pbal"},
+		{"type": "sendMediaRemoteCommand", "value": "pbpr", "modernMediaRemoteCommand": "1"},
+		{"type": "notification", "value": "pbpr"},
+	} {
+		if handled, err := handleMediaSessionEvent(other, func(err error) { t.Fatal(err) }); handled || err != nil {
+			t.Fatalf("unexpected terminal event %v", other)
+		}
+	}
+}
+
+func TestReceiverMediaRemoteSeekRanges(t *testing.T) {
+	state := PlaybackState{Duration: 60, HasDuration: true}
+	windows := []any{
+		map[string]any{"start": 100.0, "duration": 20.0},
+		map[string]any{"start": 130.0, "duration": 30.0},
+	}
+	for _, tc := range []struct {
+		target float64
+		ranges any
+		want   float64
+	}{
+		{-3, nil, 0}, {75, nil, 60}, {70, windows, 100}, {115.25, windows, 115.25},
+		{121, windows, 120}, {129, windows, 130}, {175, windows, 160},
+	} {
+		if got, err := boundedSeekPosition(tc.target, state, tc.ranges); err != nil || got != tc.want {
+			t.Errorf("seek %v = %v, %v, want %v", tc.target, got, err, tc.want)
+		}
+	}
+	for _, invalid := range []any{[]any{}, "invalid", []any{
+		map[string]any{"start": 1.0, "duration": 0.0},
+		map[string]any{"start": math.NaN(), "duration": 10.0},
+		map[string]any{"start": math.MaxFloat64, "duration": math.MaxFloat64},
+	}} {
+		if _, err := boundedSeekPosition(10, state, invalid); err == nil {
+			t.Errorf("accepted invalid ranges %v", invalid)
+		}
+	}
 }

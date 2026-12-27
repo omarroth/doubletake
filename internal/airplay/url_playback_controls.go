@@ -17,6 +17,7 @@ const (
 	PlaybackStop
 	playbackPause
 	playbackResume
+	PlaybackSeekTo
 )
 
 // PlaybackControl is a command for the active media playback session.
@@ -24,6 +25,7 @@ const (
 type PlaybackControl struct {
 	Action PlaybackAction
 	SeekBy time.Duration
+	SeekTo time.Duration
 	Report func(PlaybackState, error)
 }
 
@@ -57,19 +59,19 @@ func (p *urlPlayback) setRate(paused bool) error {
 	return err
 }
 
-func (p *urlPlayback) playbackInfo() (PlaybackState, error) {
+func (p *urlPlayback) playbackInfo() (PlaybackState, any, error) {
 	headers := p.headers
 	if p.queueHeaders != nil {
 		headers = p.queueHeaders
 	}
 	body, _, err := p.client.rtspRequest("GET", "/playback-info", "", nil, headers)
 	if err != nil {
-		return PlaybackState{}, fmt.Errorf("get URL playback state: %w", err)
+		return PlaybackState{}, nil, fmt.Errorf("get URL playback state: %w", err)
 	}
 	var info map[string]any
 	if len(body) > 0 {
 		if _, err := plist.Unmarshal(body, &info); err != nil {
-			return PlaybackState{}, fmt.Errorf("decode URL playback state: %w", err)
+			return PlaybackState{}, nil, fmt.Errorf("decode URL playback state: %w", err)
 		}
 	}
 	state := PlaybackState{}
@@ -80,17 +82,20 @@ func (p *urlPlayback) playbackInfo() (PlaybackState, error) {
 	if state.HasRate {
 		p.paused = state.Rate == 0
 	}
-	return state, nil
+	return state, info["seekableTimeRanges"], nil
 }
 
 func playbackSeconds(info map[string]any, simple, cmTime string) (float64, bool) {
 	value, ok := plistNumericValue(info[simple])
 	if !ok {
 		clock, _ := info[cmTime].(map[string]any)
+		if clock == nil {
+			clock, _ = info[simple].(map[string]any)
+		}
 		ticks, tickOK := plistNumericValue(clock["value"])
 		scale, scaleOK := plistNumericValue(clock["timescale"])
 		flags, hasFlags := plistNumericValue(clock["flags"])
-		if !tickOK || !scaleOK || scale <= 0 || (hasFlags && (flags < 1 || flags > 3 || int(flags)&1 == 0)) {
+		if !tickOK || !scaleOK || scale <= 0 || math.IsInf(scale, 0) || (hasFlags && flags != 1 && flags != 3) {
 			return 0, false
 		}
 		value = ticks / scale
@@ -98,17 +103,50 @@ func playbackSeconds(info map[string]any, simple, cmTime string) (float64, bool)
 	return value, value >= 0 && !math.IsInf(value, 0)
 }
 
-func (p *urlPlayback) seekBy(delta time.Duration) error {
-	state, err := p.playbackInfo()
+// Live streams can have a moving window or gaps. Use the closest available
+// boundary when the requested position falls outside the advertised ranges.
+func boundedSeekPosition(position float64, state PlaybackState, ranges any) (float64, error) {
+	if ranges == nil {
+		if state.HasDuration && state.Duration > 0 {
+			position = math.Min(position, state.Duration)
+		}
+		return math.Max(0, position), nil
+	}
+	windows, _ := ranges.([]any)
+	closest, distance := 0.0, math.Inf(1)
+	for _, window := range windows {
+		entry, _ := window.(map[string]any)
+		start, startOK := playbackSeconds(entry, "start", "startCMTime")
+		length, lengthOK := playbackSeconds(entry, "duration", "durationCMTime")
+		if !startOK || !lengthOK || length <= 0 || math.IsInf(start+length, 0) {
+			continue
+		}
+		candidate := math.Max(start, math.Min(position, start+length))
+		if delta := math.Abs(candidate - position); delta < distance {
+			closest, distance = candidate, delta
+		}
+	}
+	if math.IsInf(distance, 1) {
+		return 0, fmt.Errorf("receiver reported no seekable time ranges")
+	}
+	return closest, nil
+}
+
+func (p *urlPlayback) seek(control PlaybackControl) error {
+	state, ranges, err := p.playbackInfo()
 	if err != nil {
 		return err
 	}
-	if !state.HasPosition {
-		return fmt.Errorf("receiver did not report a seekable playback position")
+	position := control.SeekTo.Seconds()
+	if control.Action == PlaybackSeek {
+		if !state.HasPosition {
+			return fmt.Errorf("receiver did not report a seekable playback position")
+		}
+		position = state.Position + control.SeekBy.Seconds()
 	}
-	position := math.Max(0, state.Position+delta.Seconds())
-	if state.HasDuration && state.Duration > 0 {
-		position = math.Min(position, state.Duration)
+	position, err = boundedSeekPosition(position, state, ranges)
+	if err != nil {
+		return err
 	}
 	if p.queueHeaders != nil {
 		// The receiver's /scrub handler translates to an AirPlay Video V2
@@ -135,14 +173,14 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 	case PlaybackToggle:
 		// Refresh the rate so a change made on the TV is reflected in the
 		// next keyboard toggle. Older receivers may omit the rate.
-		_, _ = p.playbackInfo()
+		_, _, _ = p.playbackInfo()
 		err = p.setRate(!p.paused)
 	case playbackPause, playbackResume:
 		err = p.setRate(control.Action == playbackPause)
-	case PlaybackSeek:
-		err = p.seekBy(control.SeekBy)
+	case PlaybackSeek, PlaybackSeekTo:
+		err = p.seek(control)
 	case PlaybackStatus:
-		state, err = p.playbackInfo()
+		state, _, err = p.playbackInfo()
 	case PlaybackStop:
 		stopped = true
 		if p.queueHeaders != nil {
@@ -164,37 +202,80 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 	return stopped
 }
 
-func receivePlaybackMediaRemote(command map[string]any, controls chan<- PlaybackControl) {
-	var action PlaybackAction
-	// Apple sends the MediaRemote command as a decimal string, with the
-	// four-character AirPlay command as the alternative on older receivers.
-	if modern, _ := command["modernMediaRemoteCommand"].(string); modern != "" {
-		switch modern {
-		case "0":
-			action = playbackResume
-		case "1":
-			action = playbackPause
-		case "2":
-			action = PlaybackToggle
-		case "3":
-			action = PlaybackStop
-		}
-	} else {
+// MediaRemote supplies seconds. Reject malformed options instead of turning
+// them into a jump to zero or overflowing a time.Duration.
+func remoteTimeOption(command map[string]any, key string, fallback time.Duration) (time.Duration, bool) {
+	params, ok := command["params"].(map[string]any)
+	if !ok && command["params"] != nil {
+		return 0, false
+	}
+	raw, present := params[key]
+	if !present {
+		return fallback, fallback > 0
+	}
+	seconds, ok := plistNumericValue(raw)
+	if !ok || math.IsNaN(seconds) || seconds < 0 || seconds*float64(time.Second) >= float64(math.MaxInt64) {
+		return 0, false
+	}
+	return time.Duration(seconds * float64(time.Second)), true
+}
+
+// AirPlaySender's APMediaRemoteCommandSinkHandleAPCommand translates legacy
+// four-character commands to the same IDs as modern MediaRemote commands.
+func mediaRemoteControl(command map[string]any) PlaybackControl {
+	id, _ := command["modernMediaRemoteCommand"].(string)
+	if id == "" {
 		switch command["value"] {
 		case "play", "plrs":
-			action = playbackResume
-		case "paus":
-			action = playbackPause
+			id = "0"
+		case "paus", "dpau":
+			id = "1"
 		case "plps":
-			action = PlaybackToggle
+			id = "2"
 		case "stop":
-			action = PlaybackStop
+			id = "3"
+		case "skpf":
+			id = "17"
+		case "skpb":
+			id = "18"
+		case "spos":
+			id = "24"
 		}
 	}
-	if action != 0 {
-		select {
-		case controls <- PlaybackControl{Action: action}:
-		default:
+	switch id {
+	case "0":
+		return PlaybackControl{Action: playbackResume}
+	case "1":
+		return PlaybackControl{Action: playbackPause}
+	case "2":
+		return PlaybackControl{Action: PlaybackToggle}
+	case "3":
+		return PlaybackControl{Action: PlaybackStop}
+	case "17", "18":
+		// Match Doubletake's keyboard skip when no interval is supplied.
+		delta, ok := remoteTimeOption(command, "kMRMediaRemoteOptionSkipInterval", 10*time.Second)
+		if ok && delta > 0 {
+			if id == "18" {
+				delta = -delta
+			}
+			return PlaybackControl{Action: PlaybackSeek, SeekBy: delta}
 		}
+	case "24":
+		position, ok := remoteTimeOption(command, "kMRMediaRemoteOptionPlaybackPosition", 0)
+		if ok {
+			return PlaybackControl{Action: PlaybackSeekTo, SeekTo: position}
+		}
+	}
+	return PlaybackControl{}
+}
+
+func receivePlaybackMediaRemote(command map[string]any, controls chan<- PlaybackControl, seekable bool) {
+	control := mediaRemoteControl(command)
+	if control.Action == 0 || !seekable && (control.Action == PlaybackSeek || control.Action == PlaybackSeekTo) {
+		return
+	}
+	select {
+	case controls <- control:
+	default:
 	}
 }

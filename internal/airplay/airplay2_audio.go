@@ -226,27 +226,27 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		if cfg.Buffered {
 			bufferedControls = make(chan PlaybackControl, 8)
 		}
+		failPlayback := func(failure error) {
+			select {
+			case downgrade <- failure:
+			default:
+			}
+		}
 		event, err = client.connectEventRequests(timingCtx, eventPort, func(request eventRequest, _ time.Time) error {
 			command, err := decodePlaybackEvent(request)
 			if err != nil {
 				return err
 			}
+			if handled, err := handleMediaSessionEvent(command, failPlayback); handled {
+				return err
+			}
 			switch command["type"] {
-			case "handleSessionDowngrade":
-				failure, err := sessionDowngrade(command)
-				if err != nil {
-					return err
-				}
-				select {
-				case downgrade <- failure:
-				default:
-				}
 			case "sendMediaRemoteCommand":
 				if err := volumeEvents.receive(command); err != nil {
 					return err
 				}
 				if bufferedControls != nil {
-					receivePlaybackMediaRemote(command, bufferedControls)
+					receivePlaybackMediaRemote(command, bufferedControls, false)
 				}
 			case "updateTimingPeerInfo":
 				if clock != nil {

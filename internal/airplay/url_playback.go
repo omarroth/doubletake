@@ -330,16 +330,11 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 	if err != nil {
 		return err
 	}
-	switch command["type"] {
-	case "handleSessionDowngrade":
-		failure, err := sessionDowngrade(command)
-		if err != nil {
-			return err
-		}
-		events.finish(failure)
-		return nil
-	case "sendMediaRemoteCommand":
-		receivePlaybackMediaRemote(command, events.controls)
+	if handled, err := handleMediaSessionEvent(command, events.finish); handled {
+		return err
+	}
+	if command["type"] == "sendMediaRemoteCommand" {
+		receivePlaybackMediaRemote(command, events.controls, true)
 		return nil
 	}
 	if events.ready == nil {
@@ -447,7 +442,7 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 				}
 			}
 		}
-		info, err := p.playbackInfo()
+		info, _, err := p.playbackInfo()
 		if err != nil {
 			return err
 		}

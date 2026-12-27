@@ -346,6 +346,30 @@ type mirrorEvents struct {
 	targetWidth, targetHeight int
 }
 
+// ErrPlaybackPrevented indicates that the receiver explicitly revoked playback.
+var ErrPlaybackPrevented = errors.New("receiver prevented AirPlay playback")
+
+// Apple treats the DACP prevent-playback command as an endpoint failure.
+// A later allow command does not restart the interrupted media session.
+func handleMediaSessionEvent(command map[string]any, fail func(error)) (bool, error) {
+	switch command["type"] {
+	case "handleSessionDowngrade":
+		failure, err := sessionDowngrade(command)
+		if err != nil {
+			return true, err
+		}
+		fail(failure)
+		return true, nil
+	case "sendMediaRemoteCommand":
+		modern, _ := command["modernMediaRemoteCommand"].(string)
+		if modern == "" && command["value"] == "pbpr" {
+			fail(ErrPlaybackPrevented)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // SessionDowngradeError reports loss of the media session. A receiver can
 // keep a separate remote control session alive after it stops rendering.
 type SessionDowngradeError struct{ ReasonCode int }
@@ -360,6 +384,17 @@ func sessionDowngrade(command map[string]any) (*SessionDowngradeError, error) {
 		return nil, errors.New("invalid session downgrade reasonCode")
 	}
 	return &SessionDowngradeError{ReasonCode: int(reason)}, nil
+}
+
+func (e *mirrorEvents) fail(failure error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.failure == nil {
+		e.failure = failure
+		if e.session != nil {
+			e.session.failStream(failure)
+		}
+	}
 }
 
 func (e *mirrorEvents) activate(session *MirrorSession) error {
@@ -457,28 +492,16 @@ func handleMirrorEvent(request eventRequest, clock *mediaClock, keyFrames chan<-
 	if _, err := plist.Unmarshal(request.body, &command); err != nil {
 		return fmt.Errorf("decode event command: %w", err)
 	}
+	if events != nil {
+		if handled, err := handleMediaSessionEvent(command, events.fail); handled {
+			return err
+		}
+	}
 	commandType, _ := command["type"].(string)
 	switch commandType {
 	case "sendMediaRemoteCommand":
 		if events != nil {
 			return events.volume.receive(command)
-		}
-		return nil
-	case "handleSessionDowngrade":
-		if events == nil {
-			return nil
-		}
-		failure, err := sessionDowngrade(command)
-		if err != nil {
-			return err
-		}
-		events.mu.Lock()
-		defer events.mu.Unlock()
-		if events.failure == nil {
-			events.failure = failure
-			if events.session != nil {
-				events.session.failStream(failure)
-			}
 		}
 		return nil
 	case "updateDisplayInfo", "updateInfo":
