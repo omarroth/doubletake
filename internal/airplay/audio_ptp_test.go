@@ -1,11 +1,15 @@
 package airplay
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
+
+	"howett.net/plist"
 )
 
 func TestPassiveAudioPTPSetup(t *testing.T) {
@@ -174,5 +178,84 @@ func TestAudioPeerUpdateDuringPassiveProbe(t *testing.T) {
 	}
 	if state.canListenPassively() {
 		t.Fatal("passive exception survived timing update")
+	}
+}
+
+func TestAudioPeerNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		extended bool
+		status   int
+		retry    bool
+	}{
+		{"legacy", false, 200, false},
+		{"extended", true, 200, false},
+		{"unsupported", true, 501, true},
+		{"method denied", true, 405, true},
+		{"wrong state", true, 455, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := net.Pipe()
+			defer local.Close()
+			defer remote.Close()
+			_ = remote.SetDeadline(time.Now().Add(3 * time.Second))
+			client := &AirPlayClient{conn: local}
+			info := &ReceiverInfo{}
+			if tc.extended {
+				info.Features = 1 << featureSetPeersExtended
+			}
+			peer := newAudioTimingPeer(map[string]any{"asyncPTPClockConfig": true}, false)
+			done := make(chan error, 1)
+			go func() {
+				done <- client.setAudioPeers("rtsp://sender/1", info, []map[string]any{{"ID": "sender", "ClockID": uint64(77), "Addresses": []string{"192.0.2.1"}}}, net.ParseIP("192.0.2.2"), net.ParseIP("192.0.2.1"), peer)
+			}()
+			reader := bufio.NewReader(remote)
+			for attempt := 0; ; attempt++ {
+				req, err := readRTSPTestRequest(reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				value := map[string]any{"ClockID": uint64(42)}
+				if tc.extended && attempt == 0 {
+					var list []map[string]any
+					if _, err := plist.Unmarshal(req.body, &list); err != nil || req.method != "SETPEERSX" || len(list) != 1 || list[0]["ID"] != "sender" {
+						t.Fatalf("extended request %s %v: %v", req.method, list, err)
+					}
+				} else {
+					var addresses []string
+					if _, err := plist.Unmarshal(req.body, &addresses); err != nil || req.method != "SETPEERS" || len(addresses) != 2 || addresses[0] != "192.0.2.2" || addresses[1] != "192.0.2.1" {
+						t.Fatalf("legacy request %s %v: %v", req.method, addresses, err)
+					}
+					value = map[string]any{"timingPeerInfo": value}
+				}
+				if attempt == 0 && tc.status != 200 {
+					if err := writeRTSPTestResponse(remote, tc.status, nil, nil); err != nil {
+						t.Fatal(err)
+					}
+					if tc.retry {
+						continue
+					}
+				} else {
+					reply, err := plist.Marshal(value, plist.BinaryFormat)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := writeRTSPTestResponse(remote, 200, nil, reply); err != nil {
+						t.Fatal(err)
+					}
+				}
+				break
+			}
+			_ = remote.Close()
+			err := <-done
+			if tc.status != 200 && !tc.retry {
+				var status *HTTPStatusError
+				if !errors.As(err, &status) || status.StatusCode != tc.status {
+					t.Fatalf("lost status: %v", err)
+				}
+			} else if err != nil || !peer.acceptsExchange(42) || peer.acceptsExchange(77) {
+				t.Fatalf("peer reply was not applied: %v", err)
+			}
+		})
 	}
 }

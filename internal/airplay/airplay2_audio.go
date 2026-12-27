@@ -15,7 +15,10 @@ import (
 	"howett.net/plist"
 )
 
-const featureUnifiedMedia uint = 38
+const (
+	featureUnifiedMedia     uint = 38
+	featureSetPeersExtended uint = 52
+)
 
 var errAudioPTPUnavailable = errors.New("AirPlay 2 media PTP clock unavailable")
 
@@ -179,6 +182,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		"deviceID": uuidToMAC(client.PairingID), "sessionUUID": sessionUUID,
 		"timingProtocol": timingProtocol,
 	}
+	var localPeers []map[string]any
 	if clock == nil {
 		request["timingPort"] = timing.LocalAddr().(*net.UDPAddr).Port
 	} else {
@@ -191,7 +195,8 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		request["name"], request["groupUUID"] = pairingClientName(), clock.groupID
 		request["groupContainsGroupLeader"] = false
 		request["timingPeerInfo"] = timingPeer
-		request["timingPeerList"] = []any{timingPeer}
+		localPeers = []map[string]any{timingPeer}
+		request["timingPeerList"] = localPeers
 		request["asyncPTPClockConfig"] = true
 	}
 	session, err := client.setupDirectAudio(uri, request, ptpBindErr)
@@ -274,21 +279,8 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		return nil, err
 	}
 	if clock != nil {
-		body, err := plist.Marshal([]string{peer.IP.String(), local.IP.String()}, plist.BinaryFormat)
-		if err != nil {
+		if err := client.setAudioPeers(uri, info, localPeers, peer.IP, local.IP, timingPeer); err != nil {
 			return nil, err
-		}
-		reply, _, err := client.rtspRequest("SETPEERS", uri, "application/x-apple-binary-plist", body, nil)
-		if err != nil {
-			return nil, fmt.Errorf("AirPlay 2 audio SETPEERS: %w", err)
-		}
-		if len(reply) > 0 {
-			var response map[string]any
-			if _, err := plist.Unmarshal(reply, &response); err == nil && response["timingPeerInfo"] != nil {
-				if err := timingPeer.update(response["timingPeerInfo"]); err != nil {
-					dbg("[PTP] SETPEERS: %v", err)
-				}
-			}
 		}
 		timeout := 6 * time.Second
 		if cfg.Buffered {
@@ -337,6 +329,51 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,
 		},
 	}, nil
+}
+
+// SETPEERSX carries the sender's serialized timing peer descriptors. The
+// legacy address list is still needed for receivers without feature 52.
+func (client *AirPlayClient) setAudioPeers(uri string, info *ReceiverInfo, peers []map[string]any, remote, local net.IP, timing *audioTimingPeer) error {
+	method := "SETPEERS"
+	if info.HasFeature(featureSetPeersExtended) {
+		method = "SETPEERSX"
+	}
+	for {
+		var payload any = peers
+		if method == "SETPEERS" {
+			payload = []string{remote.String(), local.String()}
+		}
+		body, err := plist.Marshal(payload, plist.BinaryFormat)
+		if err != nil {
+			return fmt.Errorf("encode %s: %w", method, err)
+		}
+		reply, _, err := client.rtspRequest(method, uri, "application/x-apple-binary-plist", body, nil)
+		if err != nil {
+			var status *HTTPStatusError
+			if method == "SETPEERSX" && errors.As(err, &status) && (status.StatusCode == 405 || status.StatusCode == 501) {
+				method = "SETPEERS"
+				continue
+			}
+			return fmt.Errorf("AirPlay 2 audio %s: %w", method, err)
+		}
+		if len(reply) > 0 {
+			var response map[string]any
+			if _, err := plist.Unmarshal(reply, &response); err != nil {
+				dbg("[PTP] decode %s reply: %v", method, err)
+			} else if len(response) > 0 {
+				// Apple's reply is a peer dictionary. Also accept receivers
+				// that reuse the SETUP response envelope.
+				value, wrapped := response["timingPeerInfo"]
+				if !wrapped {
+					value = response
+				}
+				if err := timing.update(value); err != nil {
+					dbg("[PTP] %s: %v", method, err)
+				}
+			}
+		}
+		return nil
+	}
 }
 
 // A realtime receiver can follow the sender's grandmaster without supplying

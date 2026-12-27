@@ -101,7 +101,7 @@ func TestBufferedAudioLosslessPlayback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer server.Close()
-	server.profile.features |= 1 << featurePTP
+	server.profile.features |= 1<<featurePTP | 1<<featureSetPeersExtended
 	server.profile.sourceVersion = "1005.13.2"
 	pool := &ptpClockPool{bind: func() (*net.UDPConn, *net.UDPConn, error) {
 		event, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -300,7 +300,7 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 			continue
 		}
 		var body map[string]any
-		if len(req.body) != 0 && req.method != "SETPEERS" {
+		if len(req.body) != 0 && req.method != "SETPEERSX" {
 			if _, err := plist.Unmarshal(req.body, &body); err != nil {
 				return nil, err
 			}
@@ -358,13 +358,18 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 				{"type": 103, "dataPort": media.Addr().(*net.TCPAddr).Port},
 			}}, plist.BinaryFormat)
 			stage++
-		case stage == 3 && req.method == "SETPEERS":
+		case stage == 3 && req.method == "SETPEERSX":
+			var peers []map[string]any
+			if _, err := plist.Unmarshal(req.body, &peers); err != nil || len(peers) != 1 || plistUint64(peers[0]["ClockID"]) != clockID || peers[0]["ID"] == nil {
+				return nil, fmt.Errorf("unexpected extended peer list %v", peers)
+			}
+			response.body, err = plist.Marshal(map[string]any{"ClockID": uint64(43)}, plist.BinaryFormat)
 			// PTP packet exchange itself is covered by the dedicated clock tests.
 			pool.mu.Lock()
 			clock := pool.clock
 			clock.mu.Lock()
 			now := time.Now()
-			clock.exchanges[netip.MustParseAddr("127.0.0.1")] = ptpPeerExchange{clockID: 42, first: now.Add(-ptpClockLockInterval), last: now, count: 3}
+			clock.exchanges[netip.MustParseAddr("127.0.0.1")] = ptpPeerExchange{clockID: 43, first: now.Add(-ptpClockLockInterval), last: now, count: 3}
 			clock.mu.Unlock()
 			pool.mu.Unlock()
 			stage++
