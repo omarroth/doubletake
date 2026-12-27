@@ -270,6 +270,12 @@ func (p *urlPlayback) waitForQueue(ctx context.Context, ready <-chan struct{}, e
 				return nil
 			}
 		case err := <-closed:
+			// A final event and EOF may already be queued together.
+			select {
+			case result := <-end:
+				return result
+			default:
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -324,7 +330,15 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 	if err != nil {
 		return err
 	}
-	if command["type"] == "sendMediaRemoteCommand" {
+	switch command["type"] {
+	case "handleSessionDowngrade":
+		failure, err := sessionDowngrade(command)
+		if err != nil {
+			return err
+		}
+		events.finish(failure)
+		return nil
+	case "sendMediaRemoteCommand":
 		receivePlaybackMediaRemote(command, events.controls)
 		return nil
 	}
@@ -377,8 +391,10 @@ func (events *urlPlaybackEvents) finish(err error) {
 }
 
 func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
+	var end <-chan error
 	if p.event != nil {
-		events := urlPlaybackEvents{controls: p.receiverControls}
+		events := urlPlaybackEvents{itemID: p.uuid, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
+		end = events.end
 		go func() { _ = serveEventRequests(ctx, p.event, events.receive) }()
 		if err := p.record(); err != nil {
 			return fmt.Errorf("URL playback RECORD: %w", err)
@@ -410,6 +426,8 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case result := <-end:
+			return result
 		case control, ok := <-p.controls:
 			if !ok {
 				p.controls = nil

@@ -20,14 +20,16 @@ import (
 
 func TestReceiverURLPlayback(t *testing.T) {
 	for _, tc := range []struct {
-		name, file          string
-		v2                  bool
-		control, skipRecord bool
+		name, file                     string
+		v2                             bool
+		control, skipRecord, downgrade bool
 	}{
-		{"Video V2 HLS", "/video.m3u8?token=a%2Bb", true, false, false},
-		{"legacy endpoint over HAP", "/video.mp4", false, false, false},
-		{"Video V2 controls", "/video.m3u8", true, true, true},
-		{"legacy controls", "/video.mp4", false, true, true},
+		{"Video V2 HLS", "/video.m3u8?token=a%2Bb", true, false, false, false},
+		{"legacy endpoint over HAP", "/video.mp4", false, false, false, false},
+		{"Video V2 controls", "/video.m3u8", true, true, true, false},
+		{"legacy controls", "/video.mp4", false, true, true, false},
+		{"Video V2 downgrade", "/video.m3u8", true, false, false, true},
+		{"legacy downgrade", "/video.mp4", false, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fetched := make(chan string, 1)
@@ -61,7 +63,7 @@ func TestReceiverURLPlayback(t *testing.T) {
 				conn, err := server.listener.Accept()
 				if err == nil {
 					defer conn.Close()
-					err = serveURLPlaybackFixture(ctx, server, conn, event, tc.v2, tc.skipRecord, media.URL+tc.file, receiverPaused)
+					err = serveURLPlaybackFixture(ctx, server, conn, event, tc.v2, tc.skipRecord, tc.downgrade, media.URL+tc.file, receiverPaused)
 				}
 				done <- err
 			}()
@@ -83,7 +85,13 @@ func TestReceiverURLPlayback(t *testing.T) {
 				controls = make(chan PlaybackControl)
 				go runURLPlaybackFixtureControls(ctx, controls, receiverPaused, results)
 			}
-			if err := client.PlayURLWithControls(ctx, media.URL+tc.file, 0, 0, controls); err != nil {
+			err = client.PlayURLWithControls(ctx, media.URL+tc.file, 0, 0, controls)
+			if tc.downgrade {
+				var reason *SessionDowngradeError
+				if !errors.As(err, &reason) || reason.ReasonCode != 7 {
+					t.Fatalf("expected session downgrade reason 7, got %v", err)
+				}
+			} else if err != nil {
 				select {
 				case serverErr := <-done:
 					t.Fatalf("play URL: %v (receiver: %v)", err, serverErr)
@@ -141,7 +149,7 @@ func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- Playback
 	}
 }
 
-func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn net.Conn, eventListener net.Listener, v2, skipRecord bool, source string, receiverPaused chan struct{}) error {
+func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn net.Conn, eventListener net.Listener, v2, skipRecord, downgrade bool, source string, receiverPaused chan struct{}) error {
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	pairing, err := newReceiverPairingState(receiverPairingConfig{
 		identifier: server.identifier, privateKey: server.privateKey, controllers: server.controllers,
@@ -265,7 +273,7 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 					return err
 				}
 				rate = 1
-				if err := startURLPlaybackFixtureEvents(event, itemID, receiverPaused != nil); err != nil {
+				if err := startURLPlaybackFixtureEvents(event, itemID, receiverPaused != nil, downgrade); err != nil {
 					return err
 				}
 			case 3, 4:
@@ -298,8 +306,8 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			if err := fetchURLPlaybackFixture(ctx, source); err != nil {
 				return err
 			}
-			if receiverPaused != nil {
-				if err := startURLPlaybackFixtureEvents(event, "", true); err != nil {
+			if receiverPaused != nil || downgrade {
+				if err := startURLPlaybackFixtureEvents(event, "", receiverPaused != nil, downgrade); err != nil {
 					return err
 				}
 			}
@@ -334,7 +342,7 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			polls++
 			response.body, err = plist.Marshal(info, plist.BinaryFormat)
 		case req.method == "TEARDOWN":
-			if v2 && commandIndex != len(commands) || !v2 && receiverPaused == nil && polls < 2 || !v2 && receiverPaused != nil && stage != 8 {
+			if v2 && commandIndex != len(commands) || !v2 && receiverPaused == nil && !downgrade && polls < 2 || !v2 && receiverPaused != nil && stage != 8 {
 				return errors.New("client tore down before playback completed")
 			}
 			return state.writeResponse(req, response)
@@ -370,7 +378,10 @@ func fetchURLPlaybackFixture(ctx context.Context, source string) error {
 	return nil
 }
 
-func startURLPlaybackFixtureEvents(event *receiverHAPStream, itemID string, control bool) error {
+func startURLPlaybackFixtureEvents(event *receiverHAPStream, itemID string, control, downgrade bool) error {
+	if downgrade {
+		return sendURLPlaybackFixtureEvent(event, map[string]any{"type": "handleSessionDowngrade", "reasonCode": 7}, itemID != "")
+	}
 	command := map[string]any{"type": "notification", "name": "itemPlayedToEnd", "item": map[string]any{"uuid": itemID}}
 	if control {
 		if itemID != "" {
