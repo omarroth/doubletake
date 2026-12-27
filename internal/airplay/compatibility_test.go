@@ -420,3 +420,25 @@ func TestHybridAudioDescriptorLayouts(t *testing.T) {
 		t.Fatalf("plaintext streamConnections encryption flag = %#v, want false", rtp["streamConnectionKeyUseStreamEncryptionKey"])
 	}
 }
+
+func TestRealtimeAudioCodec(t *testing.T) {
+	info := ReceiverInfo{}
+	if codec, err := realtimeAudioCodec(&info, false); err != nil || codec != AudioCodecALAC {
+		t.Fatalf("missing audioStream: %d %v", codec, err)
+	}
+	info.SupportedFormats.AudioStream = FormatMask(screenAudioFormatALAC | screenAudioFormatAACELD44100Stereo)
+	if codec, err := realtimeAudioCodec(&info, true); err != nil || codec != AudioCodecALAC {
+		t.Fatalf("mixed formats: %d %v", codec, err)
+	}
+	info.SupportedAudioFormatsExtended = map[string][]uint64{"audioStream": {24, 64}}
+	if codec, err := realtimeAudioCodec(&info, true); err != nil || codec != AudioCodecAACELD {
+		t.Fatalf("extended formats: %d %v", codec, err)
+	}
+	if _, err := realtimeAudioCodec(&info, false); !errors.Is(err, ErrAACELDUnavailable) {
+		t.Fatalf("missing encoder: %v", err)
+	}
+	info.SupportedAudioFormatsExtended["audioStream"] = []uint64{22}
+	if _, err := realtimeAudioCodec(&info, true); err == nil {
+		t.Fatal("accepted unsupported AAC-LC only")
+	}
+}

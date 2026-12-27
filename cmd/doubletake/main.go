@@ -892,7 +892,7 @@ func streamAudioOnly(ctx context.Context, device airplay.AirPlayDevice, config a
 		})
 	}
 	var shared airplay.SharedAudioCapture
-	capture, err := shared.Acquire(ctx, testMode, airplay.AudioCodecALAC, route)
+	capture, err := shared.Acquire(ctx, testMode, session.AudioCodec(), route)
 	if err != nil {
 		return fmt.Errorf("audio-only capture: %w", err)
 	}

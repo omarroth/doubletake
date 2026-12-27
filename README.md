@@ -294,7 +294,9 @@ capture. Choose one from interactive discovery, or use
 with `-no-video` to request audio-only playback on all connections. A direct
 `-target` can also identify an AirPlay 2 speaker. With `-no-video`, doubletake
 looks up the audio endpoint via mDNS. It prefers realtime AirPlay 2 audio and
-shares one PTP clock across compatible speakers.
+shares one PTP clock across compatible speakers. Realtime AirPlay 2 prefers
+44.1 kHz stereo ALAC. If a speaker offers AAC-ELD without ALAC, doubletake
+uses AAC-ELD when FDK-AAC is available.
 Speakers that offer classic RAOP can also use that transport. A speaker started
 on its own defaults to a 2-second playout lead. New live streams inherit the
 active group's lead. If a receiver needs a larger lead, start it first or set

@@ -18,11 +18,18 @@ func TestAirPlay2RealtimeAudioHeadless(t *testing.T) {
 	if exec.Command("gst-inspect-1.0", "avdec_alac").Run() != nil && exec.Command("gst-inspect-1.0", "alacdec").Run() != nil {
 		t.Skip("requires GStreamer ALAC decoding")
 	}
-	t.Run("NTP", func(t *testing.T) { testAirPlay2RealtimeAudioHeadless(t, false) })
-	t.Run("NTP after PTP bind failure", func(t *testing.T) { testAirPlay2RealtimeAudioHeadless(t, true) })
+	t.Run("NTP", func(t *testing.T) { testAirPlay2RealtimeAudioHeadless(t, false, AudioCodecALAC) })
+	t.Run("NTP after PTP bind failure", func(t *testing.T) { testAirPlay2RealtimeAudioHeadless(t, true, AudioCodecALAC) })
 }
 
-func testAirPlay2RealtimeAudioHeadless(t *testing.T, failPTPBind bool) {
+func TestAirPlay2RealtimeELD(t *testing.T) {
+	if !aacELDEncoderAvailable || exec.Command("gst-inspect-1.0", "rtponviftimestamp").Run() != nil {
+		t.Skip("requires FDK-AAC and GStreamer timestamps")
+	}
+	testAirPlay2RealtimeAudioHeadless(t, false, AudioCodecAACELD)
+}
+
+func testAirPlay2RealtimeAudioHeadless(t *testing.T, failPTPBind bool, codec AudioCodec) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -44,6 +51,12 @@ func testAirPlay2RealtimeAudioHeadless(t *testing.T, failPTPBind bool) {
 		t.Fatal(err)
 	}
 	defer receiver.Close()
+	if codec == AudioCodecAACELD {
+		receiver.profile.omitSupportedFormats = true
+		receiver.profile.features |= 1 << featureAudioFormatAACELD44100Stereo
+		receiver.profile.supportedScreenFormats = screenAudioFormatAACELD44100Stereo
+		receiver.profile.audioCodec = codec
+	}
 	go receiver.Serve(ctx)
 	address := receiver.Addr().(*net.TCPAddr)
 	device := AirPlayDevice{
@@ -58,6 +71,9 @@ func testAirPlay2RealtimeAudioHeadless(t *testing.T, failPTPBind bool) {
 		t.Fatal(err)
 	}
 	defer session.Close()
+	if session.AudioCodec() != codec {
+		t.Fatalf("negotiated codec %d, want %d", session.AudioCodec(), codec)
+	}
 	if !session.airPlay2 || session.playback.timingProtocol != timingProtocolNTP {
 		t.Fatalf("expected AirPlay 2 with NTP, got AirPlay 2=%t timing=%q", session.airPlay2, session.playback.timingProtocol)
 	}
@@ -70,7 +86,7 @@ func testAirPlay2RealtimeAudioHeadless(t *testing.T, failPTPBind bool) {
 	var source SharedAudioCapture
 	audioCtx, stopAudio := context.WithCancel(ctx)
 	defer stopAudio()
-	capture, err := source.Acquire(audioCtx, true, AudioCodecALAC, AudioSourceMonitor)
+	capture, err := source.Acquire(audioCtx, true, session.AudioCodec(), AudioSourceMonitor)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -110,6 +110,21 @@ func (i *ReceiverInfo) SupportsAudioFormat(stream string, mask uint64) bool {
 	return uint64(advertised)&mask == mask
 }
 
+func (info *ReceiverInfo) streamFormatMask(stream string, legacy FormatMask) (uint64, bool) {
+	// The extended table lists format indices. The older table stores those
+	// same indices as a bitmask, including bit 63 on some Apple receivers.
+	var formats uint64
+	if advertised, ok := info.SupportedAudioFormatsExtended[stream]; ok {
+		for _, index := range advertised {
+			if index < 64 {
+				formats |= 1 << index
+			}
+		}
+		return formats, true
+	}
+	return uint64(legacy), false
+}
+
 // effectiveSupportedFormats reproduces the legacy capability fallback used
 // when a receiver omits the entire supportedFormats dictionary. An explicitly
 // supplied dictionary, including an empty stream mask, always takes precedence.

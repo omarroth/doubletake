@@ -23,17 +23,7 @@ type bufferedAudioFormat struct {
 }
 
 func selectBufferedAudioFormat(info *ReceiverInfo) (bufferedAudioFormat, error) {
-	// The extended table lists format indices. The older table stores those
-	// same indices as a bitmask, including bit 63 on some Apple receivers.
-	formats := uint64(info.SupportedFormats.BufferStream)
-	if advertised, ok := info.SupportedAudioFormatsExtended["bufferStream"]; ok {
-		formats = 0
-		for _, index := range advertised {
-			if index < 64 {
-				formats |= 1 << index
-			}
-		}
-	}
+	formats, _ := info.streamFormatMask("bufferStream", info.SupportedFormats.BufferStream)
 	for _, format := range []bufferedAudioFormat{
 		{21, 48000, 24}, {19, 44100, 24}, {20, 48000, 16}, {18, 44100, 16},
 	} {

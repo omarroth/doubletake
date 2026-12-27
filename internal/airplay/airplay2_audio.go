@@ -42,6 +42,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		return nil, fmt.Errorf("AirPlay 2 audio /info: %w", err)
 	}
 	var format bufferedAudioFormat
+	var codec AudioCodec
 	if cfg.Buffered {
 		format, err = selectBufferedAudioFormat(info)
 		if err != nil {
@@ -49,6 +50,12 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		}
 		if !info.supportsPTP() {
 			return nil, errors.New("buffered AirPlay 2 audio requires a receiver that supports PTP")
+		}
+	}
+	if !cfg.Buffered {
+		codec, err = realtimeAudioCodec(info, aacELDEncoderAvailable)
+		if err != nil {
+			return nil, err
 		}
 	}
 	if expectedID == "" {
@@ -261,7 +268,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 			}()
 		}
 	} else {
-		stream, err = client.setupRealtimeAudio(uri, lead, control, data, streamKey, sessionID, clock != nil, ptpBindErr)
+		stream, err = client.setupRealtimeAudio(uri, codec, lead, control, data, streamKey, sessionID, clock != nil, ptpBindErr)
 	}
 	if err != nil {
 		return nil, err
@@ -424,12 +431,29 @@ func (clock *sharedPTPClock) checkPassiveAudioPeer(ctx context.Context, peer net
 	return check()
 }
 
-func (client *AirPlayClient) setupRealtimeAudio(uri string, lead time.Duration, control, data net.PacketConn, streamKey []byte, sessionID uint32, ptp bool, ptpBindErr error) (*AudioStream, error) {
+// Prefer lossless stereo when both codecs are available. Older speakers
+// omit audioStream entirely, in which case retain the ALAC default.
+func realtimeAudioCodec(info *ReceiverInfo, allowELD bool) (AudioCodec, error) {
+	mask, extended := info.streamFormatMask("audioStream", info.effectiveSupportedFormats().AudioStream)
+	switch {
+	case mask&screenAudioFormatALAC != 0 || mask == 0 && !extended:
+		return AudioCodecALAC, nil
+	case mask&screenAudioFormatAACELD44100Stereo != 0:
+		if !allowELD {
+			return 0, fmt.Errorf("%w: receiver requires AAC-ELD for realtime audio", ErrAACELDUnavailable)
+		}
+		return AudioCodecAACELD, nil
+	default:
+		return 0, fmt.Errorf("receiver offers no supported 44.1 kHz stereo realtime audio format (mask %#x)", mask)
+	}
+}
+
+func (client *AirPlayClient) setupRealtimeAudio(uri string, codec AudioCodec, lead time.Duration, control, data net.PacketConn, streamKey []byte, sessionID uint32, ptp bool, ptpBindErr error) (*AudioStream, error) {
 	samples := durationToAudioSamples(lead)
 	if samples <= 0 || samples > 1<<31-1 {
 		return nil, fmt.Errorf("invalid realtime audio lead %v", lead)
 	}
-	ct, spf, format, _, _, _ := AudioCodecALAC.Info()
+	ct, spf, format, _, _, _ := codec.Info()
 	descriptor := map[string]any{
 		"type": 96, "ct": ct, "spf": spf, "sr": audioSampleRate, "audioFormat": format,
 		"audioMode": "default", "isMedia": true, "shk": streamKey, "streamConnectionID": sessionID,

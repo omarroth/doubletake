@@ -368,14 +368,22 @@ func (s *AudioOnlySession) PlayoutTransport() (transport, clock string) {
 	return transport, s.playback.timingProtocol
 }
 
-// Stream consumes one ALAC tap. Joining another session on the same timestamped
+// AudioCodec returns the codec required by the negotiated audio session.
+func (s *AudioOnlySession) AudioCodec() AudioCodec {
+	if s.stream != nil && s.stream.ct == byte(AudioCodecAACELD) {
+		return AudioCodecAACELD
+	}
+	return AudioCodecALAC
+}
+
+// Stream consumes one encoded tap. Joining another session on the same timestamped
 // capture keeps both mappings aligned at capture PTS plus the common lead.
 func (s *AudioOnlySession) Stream(ctx context.Context, capture *AudioCapture) error {
 	if s.stream == nil {
 		return errors.New("realtime capture requires a realtime audio session")
 	}
-	if capture.codec != AudioCodecALAC {
-		return errors.New("direct audio requires an ALAC audio capture")
+	if capture.codec != s.AudioCodec() {
+		return fmt.Errorf("capture codec %d does not match negotiated direct audio codec %d", capture.codec, s.AudioCodec())
 	}
 	return s.runAudioStream(ctx, capture.Stop, capture.outputVolume, func(ctx context.Context) error {
 		return s.stream.play(ctx, capture, s.playback)

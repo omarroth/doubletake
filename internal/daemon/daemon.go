@@ -1690,7 +1690,7 @@ func (d *Daemon) streamAudioOnly(ctx context.Context, entry *activeStream, devic
 		return err
 	}
 	defer session.Close()
-	capture, err := d.audioCapture.AcquireWithPlayoutLead(ctx, d.cfg.TestMode, airplay.AudioCodecALAC, d.cfg.AudioSource, session.PlayoutLatency())
+	capture, err := d.audioCapture.AcquireWithPlayoutLead(ctx, d.cfg.TestMode, session.AudioCodec(), d.cfg.AudioSource, session.PlayoutLatency())
 	if err != nil {
 		return fmt.Errorf("audio-only capture: %w", err)
 	}
