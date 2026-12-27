@@ -181,6 +181,8 @@ func waitForMediaPTS(ctx context.Context, pts time.Time) error {
 // the pipeline running time relative to this epoch. Preserve track offsets.
 var mediaPTSEpoch = time.Unix(0, 0)
 
+const mediaPreroll = 50 * time.Millisecond
+
 type mediaPlaybackTimeline struct {
 	ctx   context.Context
 	once  sync.Once
@@ -188,17 +190,18 @@ type mediaPlaybackTimeline struct {
 }
 
 func (p *mediaPlaybackTimeline) localPTS(pts time.Time) time.Time {
-	p.once.Do(func() { p.start = time.Now().Add(50 * time.Millisecond) })
+	p.once.Do(func() { p.start = time.Now().Add(mediaPreroll) })
 	return p.start.Add(pts.Sub(mediaPTSEpoch))
 }
 
 type mediaAudioPlayback struct {
-	capture  *AudioCapture
-	timeline *mediaPlaybackTimeline
-	reader   *rtpL16PCMFrameReader
-	lead     func() time.Duration
-	lastEnd  time.Time
-	present  atomic.Bool
+	capture        *AudioCapture
+	timeline       *mediaPlaybackTimeline
+	reader         *rtpL16PCMFrameReader
+	lead           func() time.Duration
+	firstReadAhead time.Duration
+	lastEnd        time.Time
+	present        atomic.Bool
 }
 
 func (a *mediaAudioPlayback) ReadPCMFrame(dst []byte) (time.Time, error) {
@@ -219,7 +222,11 @@ func (a *mediaAudioPlayback) ReadPCMFramePosition(dst []byte) (audioPCMFramePosi
 	a.present.Store(true)
 	position.PTS = a.timeline.localPTS(position.PTS)
 	a.lastEnd = position.PTS.Add(audioSamplesDuration(uint64(len(dst) / audioBytesPerSampleFrame)))
-	return position, waitForMediaPTS(a.timeline.ctx, position.PTS)
+	// Only the first NTP mapping can use the existing media preroll.
+	// Preserve the PCM timestamp and pace all later reads at their PTS.
+	ready := position.PTS.Add(-a.firstReadAhead)
+	a.firstReadAhead = 0
+	return position, waitForMediaPTS(a.timeline.ctx, ready)
 }
 
 func playbackSinkProperty(name string, args []string) string {
@@ -263,6 +270,9 @@ func launchMediaAV(ctx context.Context, cfg CaptureConfig, encoder encoderResult
 	audio := &mediaAudioPlayback{capture: audioCapture, timeline: timeline, reader: reader, lead: func() time.Duration {
 		return audioLatencyDuration(session.AudioStream().currentLatencySamples())
 	}}
+	if session.timingProtocol == timingProtocolNTP {
+		audio.firstReadAhead = mediaPreroll
+	}
 	audioCapture.pcmFrames = audio
 	return pipeline, audio, nil
 }

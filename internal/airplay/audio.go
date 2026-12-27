@@ -1457,7 +1457,18 @@ func (p audioPlayback) initialSyncDelay(remaining time.Duration) time.Duration {
 	return delay
 }
 
-// StreamAudio streams captured audio once the first video frame is sent.
+// Finite media can supply its first NTP sample during decoder preroll.
+// Publish its clock mapping immediately, but keep the first packet on
+// the original schedule, including any intentional audio track offset.
+func (p audioPlayback) initialPacketWait(untilPTS, latency time.Duration, finite bool) time.Duration {
+	if finite && p.mirroring && p.timingProtocol == timingProtocolNTP && untilPTS > 0 {
+		return untilPTS + p.initialSyncDelay(latency)
+	}
+	return p.initialSyncDelay(untilPTS + latency)
+}
+
+// StreamAudio waits for the first picture on live captures. Media inputs
+// use their common timeline so both tracks retain their original offsets.
 func (s *MirrorSession) StreamAudio(ctx context.Context, capture *AudioCapture, stream *AudioStream) error {
 	now := s.frameClockNow
 	if now == nil {
@@ -1587,8 +1598,8 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	dbg("[AUDIO] sent initial source clock mapping pts=%v sourceRTP=%d rtp=%d",
 		firstFramePosition.PTS, firstFramePosition.SourceRTP, firstFrameRTP)
 
-	remaining := firstFramePosition.PTS.Sub(mediaNow()) + audioLatencyDuration(initialLatency)
-	if delay := playback.initialSyncDelay(remaining); delay > 0 {
+	untilPTS := firstFramePosition.PTS.Sub(mediaNow())
+	if delay := playback.initialPacketWait(untilPTS, audioLatencyDuration(initialLatency), capture.finite); delay > 0 {
 		// A single lost or reordered UDP announcement would leave the receiver
 		// estimating timestamps until the next periodic update. Refresh the same
 		// mapping halfway through the existing preroll, without a second reset.
