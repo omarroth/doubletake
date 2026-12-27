@@ -310,10 +310,10 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 		case stage == 0 && req.method == "SETUP":
 			peer, _ := body["timingPeerInfo"].(map[string]any)
 			clockID = plistUint64(peer["ClockID"])
-			if body["timingProtocol"] != "PTP" || clockID == 0 || body["streams"] != nil {
+			if body["asyncPTPClockConfig"] != true || body["timingProtocol"] != "PTP" || clockID == 0 || body["streams"] != nil {
 				return nil, errors.New("invalid buffered session SETUP")
 			}
-			response.body, err = plist.Marshal(map[string]any{"eventPort": events.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
+			response.body, err = plist.Marshal(map[string]any{"asyncPTPClockConfig": true, "eventPort": events.Addr().(*net.TCPAddr).Port}, plist.BinaryFormat)
 			stage++
 		case stage == 1 && req.method == "RECORD":
 			conn, err := events.Accept()
@@ -328,6 +328,9 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 			writer := hkdfSHA512(keys.sharedSecret, salt, []byte("Events-Write-Encryption-Key"), chacha20poly1305.KeySize)
 			event, err := newReceiverHAPStream(conn, reader, writer)
 			if err != nil {
+				return nil, err
+			}
+			if err := sendURLPlaybackFixtureEvent(event, map[string]any{"type": "updateTimingPeerInfo", "value": map[string]any{"ClockID": uint64(42)}}, false); err != nil {
 				return nil, err
 			}
 			go func() {
@@ -361,7 +364,7 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 			clock := pool.clock
 			clock.mu.Lock()
 			now := time.Now()
-			clock.exchanges[netip.MustParseAddr("127.0.0.1")] = ptpPeerExchange{first: now.Add(-ptpClockLockInterval), last: now, count: 3}
+			clock.exchanges[netip.MustParseAddr("127.0.0.1")] = ptpPeerExchange{clockID: 42, first: now.Add(-ptpClockLockInterval), last: now, count: 3}
 			clock.mu.Unlock()
 			pool.mu.Unlock()
 			stage++

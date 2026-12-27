@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"howett.net/plist"
@@ -184,6 +185,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		request["groupContainsGroupLeader"] = false
 		request["timingPeerInfo"] = timingPeer
 		request["timingPeerList"] = []any{timingPeer}
+		request["asyncPTPClockConfig"] = true
 	}
 	session, err := client.setupDirectAudio(uri, request, ptpBindErr)
 	if err != nil {
@@ -200,19 +202,28 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		go sendNTPTimingProbesWithClock(timingCtx, timing, client.sessionPeerHost(), timingPort, nowNTP)
 	}
 	var bufferedControls chan PlaybackControl
+	timingPeer := newAudioTimingPeer(session, cfg.Buffered)
 	if eventPort := plistInt(session["eventPort"]); eventPort > 0 && eventPort <= 65535 {
 		if cfg.Buffered {
 			bufferedControls = make(chan PlaybackControl, 8)
-			event, err = client.connectEventRequests(timingCtx, eventPort, func(request eventRequest, _ time.Time) error {
-				command, err := decodePlaybackEvent(request)
-				if err == nil && command["type"] == "sendMediaRemoteCommand" {
+		}
+		event, err = client.connectEventRequests(timingCtx, eventPort, func(request eventRequest, _ time.Time) error {
+			command, err := decodePlaybackEvent(request)
+			if err != nil {
+				return err
+			}
+			switch command["type"] {
+			case "sendMediaRemoteCommand":
+				if bufferedControls != nil {
 					receivePlaybackMediaRemote(command, bufferedControls)
 				}
-				return err
-			})
-		} else {
-			event, err = client.connectEventChannel(timingCtx, eventPort, nil, nil)
-		}
+			case "updateTimingPeerInfo":
+				if clock != nil {
+					return timingPeer.update(command["value"])
+				}
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -250,15 +261,28 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		if err != nil {
 			return nil, err
 		}
-		if _, _, err := client.rtspRequest("SETPEERS", uri, "application/x-apple-binary-plist", body, nil); err != nil {
+		reply, _, err := client.rtspRequest("SETPEERS", uri, "application/x-apple-binary-plist", body, nil)
+		if err != nil {
 			return nil, fmt.Errorf("AirPlay 2 audio SETPEERS: %w", err)
 		}
-		lockCtx, cancelLock := context.WithTimeout(ctx, 6*time.Second)
+		if len(reply) > 0 {
+			var response map[string]any
+			if _, err := plist.Unmarshal(reply, &response); err == nil && response["timingPeerInfo"] != nil {
+				if err := timingPeer.update(response["timingPeerInfo"]); err != nil {
+					dbg("[PTP] SETPEERS: %v", err)
+				}
+			}
+		}
+		timeout := 6 * time.Second
+		if cfg.Buffered {
+			timeout = 10 * time.Second
+		}
+		lockCtx, cancelLock := context.WithTimeout(ctx, timeout)
 		defer cancelLock()
 		addr := peer.AddrPort().Addr().Unmap()
 		dbg("[AUDIO] PTP grandmaster %016x", clock.clockID)
-		if err := clock.WaitPeerReady(lockCtx, addr); err != nil {
-			if !errors.Is(err, context.DeadlineExceeded) || !allowsPassiveAudioPTP(session, cfg.Buffered) {
+		if err := clock.waitPeerReady(lockCtx, addr, timingPeer); err != nil {
+			if !errors.Is(err, context.DeadlineExceeded) || !timingPeer.canListenPassively() {
 				return nil, err
 			}
 			if probeErr := clock.checkPassiveAudioPeer(ctx, addr, func() error {
@@ -266,6 +290,9 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 				return err
 			}); probeErr != nil {
 				return nil, fmt.Errorf("%w: %w", err, probeErr)
+			}
+			if !timingPeer.canListenPassively() {
+				return nil, err
 			}
 			log.Printf("[AUDIO] PTP peer %s sent no delay requests, continuing realtime audio with unconfirmed clock synchronization", addr)
 		}
@@ -293,6 +320,55 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 // A realtime receiver can follow the sender's grandmaster without supplying
 // its own clock or requesting delay measurements. Buffered playback needs
 // confirmed timing before the sender can schedule a playback anchor.
+// A shared grandmaster can have several sessions. Keep the negotiated
+// peer state per session, separate from observed UDP timing exchanges.
+type audioTimingPeer struct {
+	mu               sync.RWMutex
+	pending, passive bool
+	clockID          uint64
+}
+
+func newAudioTimingPeer(session map[string]any, buffered bool) *audioTimingPeer {
+	peer, _ := session["timingPeerInfo"].(map[string]any)
+	async, _ := session["asyncPTPClockConfig"].(bool)
+	return &audioTimingPeer{pending: async && len(peer) == 0, passive: allowsPassiveAudioPTP(session, buffered), clockID: plistUint64(peer["ClockID"])}
+}
+
+func (p *audioTimingPeer) update(value any) error {
+	info, _ := value.(map[string]any)
+	id := plistUint64(info["ClockID"])
+	if _, present := info["ClockID"]; present && id == 0 {
+		return errors.New("invalid timing peer ClockID")
+	}
+	name, _ := info["ID"].(string)
+	if id == 0 && name == "" {
+		return errors.New("missing timing peer identity")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.pending = false
+	if id != 0 {
+		p.clockID = id
+		p.passive = false
+	}
+	return nil
+}
+
+func (p *audioTimingPeer) canListenPassively() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.passive
+}
+
+func (p *audioTimingPeer) acceptsExchange(id uint64) bool {
+	if p == nil {
+		return true
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return !p.pending && (p.clockID == 0 || p.clockID == id)
+}
+
 func allowsPassiveAudioPTP(session map[string]any, buffered bool) bool {
 	peer, ok := session["timingPeerInfo"].(map[string]any)
 	if buffered || !ok || len(peer) == 0 {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
 )
 
 func TestPassiveAudioPTPSetup(t *testing.T) {
@@ -43,12 +44,12 @@ func TestPassiveAudioPTPLiveness(t *testing.T) {
 			clockCtx, closeClock := context.WithCancel(context.Background())
 			defer closeClock()
 			clock := &sharedPTPClock{ctx: clockCtx, peers: map[netip.Addr]int{peer: 1, other: 1}, exchanges: make(map[netip.Addr]ptpPeerExchange)}
-			clock.trackExchange(other)
+			clock.trackExchange(other, 1)
 			switch name {
 			case "unknown":
 				delete(clock.peers, peer)
 			case "partial":
-				clock.trackExchange(peer)
+				clock.trackExchange(peer, 1)
 			case "clock closed":
 				closeClock()
 			}
@@ -58,7 +59,7 @@ func TestPassiveAudioPTPLiveness(t *testing.T) {
 				probes++
 				switch name {
 				case "late":
-					clock.trackExchange(peer)
+					clock.trackExchange(peer, 1)
 				case "unresponsive":
 					return failure
 				case "cancelled":
@@ -128,5 +129,50 @@ func TestClassicAudioFallbackMatchesDirectTarget(t *testing.T) {
 		if matches(&bad) {
 			t.Fatalf("selected unrelated endpoint %+v", bad)
 		}
+	}
+}
+
+func TestAsyncAudioPeerReadiness(t *testing.T) {
+	peer := netip.MustParseAddr("192.0.2.5")
+	clock := &sharedPTPClock{ctx: context.Background(), peers: map[netip.Addr]int{peer: 1}, exchanges: make(map[netip.Addr]ptpPeerExchange)}
+	state := newAudioTimingPeer(map[string]any{"asyncPTPClockConfig": true}, false)
+	if state.acceptsExchange(7) || state.canListenPassively() {
+		t.Fatal("accepted pending async peer")
+	}
+	if state.update(map[string]any{"ClockID": "invalid"}) == nil || state.acceptsExchange(7) {
+		t.Fatal("accepted malformed peer")
+	}
+	clock.trackExchange(peer, 6)
+	clock.trackExchange(peer, 7)
+	if clock.exchanges[peer].count != 1 {
+		t.Fatal("combined different PTP source clocks")
+	}
+	now := time.Now()
+	clock.exchanges[peer] = ptpPeerExchange{first: now.Add(-ptpClockLockInterval), last: now, count: 3, clockID: 7}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- clock.waitPeerReady(ctx, peer, state) }()
+	if err := state.update(map[string]any{"ClockID": uint64(7)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if state.acceptsExchange(6) || state.canListenPassively() {
+		t.Fatal("accepted stale or passive peer")
+	}
+}
+
+func TestAudioPeerUpdateDuringPassiveProbe(t *testing.T) {
+	state := newAudioTimingPeer(map[string]any{"timingPeerInfo": map[string]any{"ID": "speaker"}}, false)
+	if !state.canListenPassively() {
+		t.Fatal("expected synchronous listener")
+	}
+	if err := state.update(map[string]any{"ClockID": uint64(8)}); err != nil {
+		t.Fatal(err)
+	}
+	if state.canListenPassively() {
+		t.Fatal("passive exception survived timing update")
 	}
 }

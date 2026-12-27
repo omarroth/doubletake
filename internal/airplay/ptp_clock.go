@@ -48,9 +48,10 @@ const (
 )
 
 type ptpPeerExchange struct {
-	first time.Time
-	last  time.Time
-	count uint32
+	clockID uint64
+	first   time.Time
+	last    time.Time
+	count   uint32
 }
 
 type sharedPTPClock struct {
@@ -197,6 +198,10 @@ func (clock *sharedPTPClock) mediaTimeAt(t time.Time) (uint64, uint64) {
 }
 
 func (clock *sharedPTPClock) WaitPeerReady(ctx context.Context, peer netip.Addr) error {
+	return clock.waitPeerReady(ctx, peer, nil)
+}
+
+func (clock *sharedPTPClock) waitPeerReady(ctx context.Context, peer netip.Addr, timing *audioTimingPeer) error {
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -204,6 +209,9 @@ func (clock *sharedPTPClock) WaitPeerReady(ctx context.Context, peer netip.Addr)
 		exchange, ok := clock.exchanges[peer]
 		clock.mu.RUnlock()
 		if err := ctx.Err(); err != nil {
+			if ok && !timing.acceptsExchange(exchange.clockID) {
+				return fmt.Errorf("PTP peer %s has no matching timing configuration for source clock %016x: %w", peer, exchange.clockID, err)
+			}
 			if ok {
 				return fmt.Errorf("PTP peer %s produced %d of 3 required timing exchanges: %w", peer, exchange.count, err)
 			}
@@ -212,7 +220,7 @@ func (clock *sharedPTPClock) WaitPeerReady(ctx context.Context, peer netip.Addr)
 		if clock.ctx.Err() != nil {
 			return errors.New("PTP clock closed")
 		}
-		if ok && exchange.count >= 3 && time.Since(exchange.first) >= ptpClockLockInterval && time.Since(exchange.last) <= ptpExchangeGap {
+		if ok && timing.acceptsExchange(exchange.clockID) && exchange.count >= 3 && time.Since(exchange.first) >= ptpClockLockInterval && time.Since(exchange.last) <= ptpExchangeGap {
 			return nil
 		}
 		select {
@@ -414,11 +422,11 @@ func (clock *sharedPTPClock) receive(conn *net.UDPConn) {
 		switch messageType {
 		case ptpMessageDelayRequest:
 			if clock.sendDelayResponse(packet, source, clock.NowNanoseconds()) {
-				clock.trackExchange(peer)
+				clock.trackExchange(peer, binary.BigEndian.Uint64(packet[20:28]))
 			}
 		case ptpMessagePDelayRequest:
 			if clock.sendPDelayResponse(packet, source, clock.NowNanoseconds()) {
-				clock.trackExchange(peer)
+				clock.trackExchange(peer, binary.BigEndian.Uint64(packet[20:28]))
 			}
 		case ptpMessageSignaling:
 			clock.grantUnicast(packet, source)
@@ -441,7 +449,7 @@ func validatedPTPPacket(packet []byte) ([]byte, bool) {
 	return packet[:declared], true
 }
 
-func (clock *sharedPTPClock) trackExchange(peer netip.Addr) {
+func (clock *sharedPTPClock) trackExchange(peer netip.Addr, sourceID uint64) {
 	now := time.Now()
 	clock.mu.Lock()
 	// Ignore unrelated multicast-domain traffic. Besides avoiding readiness
@@ -452,8 +460,8 @@ func (clock *sharedPTPClock) trackExchange(peer netip.Addr) {
 		return
 	}
 	exchange := clock.exchanges[peer]
-	if exchange.last.IsZero() || now.Sub(exchange.last) > ptpExchangeGap || now.Before(exchange.last) {
-		exchange = ptpPeerExchange{first: now, count: 1}
+	if exchange.clockID != sourceID || exchange.last.IsZero() || now.Sub(exchange.last) > ptpExchangeGap || now.Before(exchange.last) {
+		exchange = ptpPeerExchange{clockID: sourceID, first: now, count: 1}
 	} else if exchange.count < ^uint32(0) {
 		exchange.count++
 	}

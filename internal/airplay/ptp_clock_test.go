@@ -251,13 +251,13 @@ func TestPTPExchangeTrackingAndReadiness(t *testing.T) {
 		exchanges: make(map[netip.Addr]ptpPeerExchange),
 	}
 
-	clock.trackExchange(netip.MustParseAddr("192.0.2.99"))
+	clock.trackExchange(netip.MustParseAddr("192.0.2.99"), 1)
 	if len(clock.exchanges) != 0 {
 		t.Fatalf("unknown peer grew exchange table: %#v", clock.exchanges)
 	}
-	clock.trackExchange(peer)
-	clock.trackExchange(peer)
-	clock.trackExchange(peer)
+	clock.trackExchange(peer, 1)
+	clock.trackExchange(peer, 1)
+	clock.trackExchange(peer, 1)
 	if got := clock.exchanges[peer].count; got != 3 {
 		t.Fatalf("exchange count = %d, want 3", got)
 	}
