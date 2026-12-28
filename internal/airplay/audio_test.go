@@ -299,7 +299,7 @@ func TestCompoundRFC2198LeavesHeadersClearAndEncryptsCodecDataAsOneRegion(t *tes
 				{payload: []byte("newer"), rtpTime: 1480},
 			}, stream.maximumPlainAudioPayloadBytes())
 			primary := []byte("current")
-			if err := stream.sendAudioREDPacket(plain, primary, 1960, 3); err != nil {
+			if _, _, err := stream.sendAudioREDPacket(plain, primary, 1960, 3); err != nil {
 				t.Fatal(err)
 			}
 			if len(conn.packets) != 1 {

@@ -744,6 +744,7 @@ type AudioStream struct {
 	markFirstPacket    bool
 	announceFlags      uint16
 	packetHistory      [audioRetransmitHistoryPackets]audioPacketHistoryEntry
+	redFeedback        audioREDFeedback
 }
 
 func (as *AudioStream) currentLatencySamples() uint32 {
@@ -916,30 +917,22 @@ func (as *AudioStream) audioChaChaAAD(header []byte, rtpTime uint32) []byte {
 	}
 }
 
-type audioREDFrame struct {
-	payload []byte
-	rtpTime uint32
-}
-
 // composeAudioREDPayload builds the RFC 2198 payload used by receivers which
 // advertise that redundancy format. The newest previous frames are preferred,
 // then serialized in chronological order before the current frame.
 func composeAudioREDPayload(primary []byte, primaryRTP uint32, previous []audioREDFrame, maximumPayloadBytes int) []byte {
-	selected := make([]audioREDFrame, 0, audioRedundancyCount)
 	used := 1 + len(primary)
-	for index := len(previous) - 1; index >= 0 && len(selected) < audioRedundancyCount; index-- {
-		frame := previous[index]
+	start := len(previous)
+	for start > 0 && len(previous)-start < maxAudioREDHistory {
+		frame := previous[start-1]
 		offset := primaryRTP - frame.rtpTime
-		if offset > 0x3fff || len(frame.payload) > 0x3ff || used+4+len(frame.payload) > maximumPayloadBytes {
+		if offset == 0 || offset > 0x3fff || len(frame.payload) > 0x3ff || used+4+len(frame.payload) > maximumPayloadBytes {
 			break
 		}
-		selected = append(selected, frame)
+		start--
 		used += 4 + len(frame.payload)
 	}
-	for left, right := 0, len(selected)-1; left < right; left, right = left+1, right-1 {
-		selected[left], selected[right] = selected[right], selected[left]
-	}
-
+	selected := previous[start:]
 	payload := make([]byte, 0, used)
 	for _, frame := range selected {
 		offset := primaryRTP - frame.rtpTime
@@ -1022,21 +1015,21 @@ func (as *AudioStream) sendAudioPacketWithPayloadTypeAndNonce(payload []byte, rt
 // sendAudioREDPacket prepares both packet forms used by RFC 2198 receivers.
 // Normal delivery uses the compound PT97 packet; receiver NACKs retrieve the
 // separately encrypted PT96 primary packet from sequence history.
-func (as *AudioStream) sendAudioREDPacket(redPayload, primary []byte, rtpTime uint32, seq uint16) error {
+func (as *AudioStream) sendAudioREDPacket(redPayload, primary []byte, rtpTime uint32, seq uint16) ([]byte, int, error) {
 	as.mu.Lock()
 	defer as.mu.Unlock()
 	clearPrefix, err := audioREDHeaderLength(redPayload)
 	if err != nil {
-		return err
+		return nil, 0, err
 	}
 	redPacket, _ := as.buildAudioPacketWithClearPrefixLocked(redPayload, clearPrefix, rtpTime, seq, audioREDPayloadType, nil)
 	primaryPacket, _ := as.buildAudioPacketLocked(primary, rtpTime, seq, audioDataPayloadType, nil)
 	as.rememberAudioPacket(seq, primaryPacket)
 	if _, err := as.conn.WriteTo(redPacket, as.remoteAddr); err != nil {
-		return err
+		return nil, 0, err
 	}
 	as.advanceAudioRTPTimeLocked(rtpTime)
-	return nil
+	return redPacket, (clearPrefix - 1) / 4, nil
 }
 
 func (as *AudioStream) buildAudioPacketLocked(payload []byte, rtpTime uint32, seq uint16, payloadType byte, reuseNonce *uint64) ([]byte, uint64) {
@@ -1136,6 +1129,7 @@ func (as *AudioStream) rememberAudioPacket(seq uint16, packet []byte) {
 	// allocation directly. This keeps retransmission byte-identical without a copy.
 	index := int(seq) % len(as.packetHistory)
 	as.historyMu.Lock()
+	as.redFeedback.latest = seq
 	as.packetHistory[index] = audioPacketHistoryEntry{valid: true, seq: seq, packet: packet}
 	as.historyMu.Unlock()
 }
@@ -1232,6 +1226,11 @@ func (as *AudioStream) handleAudioControlPacket(packet []byte, addr net.Addr) (h
 		resent++
 	}
 
+	if as.rfc2198 {
+		as.historyMu.Lock()
+		as.redFeedback.repaired(request.firstSeq, resent, time.Now())
+		as.historyMu.Unlock()
+	}
 	dbg("[AUDIO] retransmit request id=%d first=%d count=%d: resent=%d",
 		request.requestSeq, request.firstSeq, request.count, resent)
 	return true, resent, nil
@@ -1687,7 +1686,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	if !useRedundancy {
 		dbg("[AUDIO] packet redundancy disabled for codec %d: each frame sent once", audioStream.ct)
 	} else if audioStream.rfc2198 {
-		dbg("[AUDIO] RFC 2198 packet redundancy enabled: current frame plus up to two recent frames")
+		dbg("[AUDIO] RFC 2198 packet redundancy enabled: adaptive history, up to %d frames", maxAudioREDHistory)
 	} else {
 		dbg("[AUDIO] packet redundancy enabled: current frame plus two recent frames")
 	}
@@ -1710,7 +1709,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 		seq     uint16
 	}
 	var retransmitBuf [retransmitDepth]audioFrame
-	redHistory := make([]audioREDFrame, 0, audioRedundancyCount)
+	var red audioREDSender
 	frameSeq := playback.initialSeq
 	var frameCount int
 	retransmitIdx := 0
@@ -1727,7 +1726,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	frameSendGaps := 0
 	minPlayoutLead := time.Duration(0)
 	lateInInterval := 0
-	minRedundantFrames := audioRedundancyCount
+	minRedundantFrames := 0
 	maxRedundantFrames := 0
 
 	for {
@@ -1826,23 +1825,10 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 				return fmt.Errorf("audio send: %w", err)
 			}
 		} else if audioStream.rfc2198 {
-			redPayload := composeAudioREDPayload(payload, frameRTP, redHistory, audioStream.maximumPlainAudioPayloadBytes())
-			clearPrefix, headerErr := audioREDHeaderLength(redPayload)
-			if headerErr != nil {
-				return fmt.Errorf("compose audio redundancy: %w", headerErr)
-			}
-			redundantFrames = (clearPrefix - 1) / 4
-			if err := burstLimiter.wait(ctx); err != nil {
-				return err
-			}
-			if err := audioStream.sendAudioREDPacket(redPayload, payload, frameRTP, frameSeq); err != nil {
+			redundantFrames, err = red.send(ctx, audioStream, &burstLimiter, payload, frameRTP, frameSeq, lowHeadroom || late)
+			if err != nil {
 				return fmt.Errorf("audio send: %w", err)
 			}
-			if len(redHistory) == audioRedundancyCount {
-				copy(redHistory, redHistory[1:])
-				redHistory = redHistory[:audioRedundancyCount-1]
-			}
-			redHistory = append(redHistory, audioREDFrame{payload: payload, rtpTime: frameRTP})
 		} else {
 			retransmitBuf[retransmitIdx] = audioFrame{payload: payload, rtpTime: frameRTP, seq: frameSeq}
 			retransmitIdx = (retransmitIdx + 1) % retransmitDepth
@@ -1870,7 +1856,11 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 			}
 		}
 		if audioStream.rfc2198 {
-			minRedundantFrames = min(minRedundantFrames, redundantFrames)
+			if frameSendGaps == 0 {
+				minRedundantFrames = redundantFrames
+			} else {
+				minRedundantFrames = min(minRedundantFrames, redundantFrames)
+			}
 			maxRedundantFrames = max(maxRedundantFrames, redundantFrames)
 		}
 
@@ -1910,7 +1900,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 			maxFrameSendGap = 0
 			frameSendGaps = 0
 			lateInInterval = 0
-			minRedundantFrames = audioRedundancyCount
+			minRedundantFrames = 0
 			maxRedundantFrames = 0
 		}
 
