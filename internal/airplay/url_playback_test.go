@@ -163,7 +163,7 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 	var itemID string
 	commands := []string{"insertPlayQueueItem", "setProperty", "setRate"}
 	if receiverPaused != nil {
-		commands = append(commands, "seek", "setRate", "setRate", "setRate", "setRate", "seek", "stop")
+		commands = append(commands, "seek", "setRate", "setRate", "setRate", "setRate", "setRate", "seek", "stop")
 	}
 	stage, commandIndex, polls := 0, 0, 0
 	var rate float64
@@ -275,21 +275,21 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 				if err := fetchURLPlaybackFixture(ctx, source); err != nil {
 					return err
 				}
-				rate = 1.5
+				rate = 1
 				if err := startURLPlaybackFixtureEvents(event, itemID, receiverPaused != nil, downgrade); err != nil {
 					return err
 				}
-			case 4, 5, 6, 7:
-				// Hold forward, restore the receiver's original speed, pause, resume.
-				want := []float64{2, 1.5, 0, 1}[commandIndex-4]
-				if got, _ := plistNumericValue(command["rate"]); got != want {
+			case 4, 5, 6, 7, 8:
+				// Set speed, hold forward, restore speed, pause, resume.
+				want := []float64{1.5, 2, 1.5, 0, 1}[commandIndex-4]
+				if got, ok := plistNumericValue(command["rate"]); !ok || got != want {
 					return fmt.Errorf("rate command = %v, want %g", command, want)
 				}
 				rate = want
-				if commandIndex == 6 {
+				if commandIndex == 7 {
 					close(receiverPaused)
 				}
-			case 3, 8:
+			case 3, 9:
 				wantTicks := 425000 // local +10 seconds
 				if commandIndex == 3 {
 					wantTicks = 152500 // 12.25s precedes the seekable window
@@ -418,6 +418,13 @@ func startURLPlaybackFixtureEvents(event *receiverHAPStream, itemID string, cont
 		}
 		if err := sendURLPlaybackFixtureEvent(event, seek, itemID != ""); err != nil {
 			return err
+		}
+		if itemID != "" {
+			speed := map[string]any{"type": "sendMediaRemoteCommand", "modernMediaRemoteCommand": "19",
+				"params": map[string]any{"kMRMediaRemoteOptionPlaybackRate": 1.5}}
+			if err := sendURLPlaybackFixtureEvent(event, speed, true); err != nil {
+				return err
+			}
 		}
 		for _, pair := range [][2]string{{"brwd", "8"}, {"plrs", "9"}} {
 			hold := map[string]any{"type": "sendMediaRemoteCommand", "value": pair[0]}
@@ -565,6 +572,31 @@ func TestReceiverMediaRemoteSeekRanges(t *testing.T) {
 		if _, err := boundedSeekPosition(10, state, invalid); err == nil {
 			t.Errorf("accepted invalid ranges %v", invalid)
 		}
+	}
+}
+
+func TestReceiverMediaRemoteRate(t *testing.T) {
+	params := map[string]any{}
+	command := map[string]any{"modernMediaRemoteCommand": "19", "params": params, "value": "play"}
+	for _, value := range []any{nil, "2", -1, 0, math.NaN(), math.Inf(1), 1e60, 1e-60} {
+		params["kMRMediaRemoteOptionPlaybackRate"] = value
+		if got := mediaRemoteControl(command); got.Action != 0 {
+			t.Errorf("accepted invalid playback rate %v", value)
+		}
+	}
+	params["kMRMediaRemoteOptionPlaybackRate"] = 0.75
+	controls := make(chan PlaybackControl, 1)
+	var remote playbackRemote
+	remote.receive(command, controls, false)
+	if len(controls) != 0 {
+		t.Fatal("sent rate change to buffered audio")
+	}
+	remote.receive(command, controls, true)
+	if len(controls) != 1 {
+		t.Fatal("missing playback rate change")
+	}
+	if got := <-controls; got.Action != playbackSetRate || got.Rate != 0.75 {
+		t.Fatalf("unexpected rate change %+v", got)
 	}
 }
 

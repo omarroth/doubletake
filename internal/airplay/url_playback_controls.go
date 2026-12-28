@@ -22,6 +22,7 @@ const (
 	playbackRewind
 	playbackEndForward
 	playbackEndRewind
+	playbackSetRate
 )
 
 // PlaybackControl is a command for the active media playback session.
@@ -30,6 +31,7 @@ type PlaybackControl struct {
 	Action PlaybackAction
 	SeekBy time.Duration
 	SeekTo time.Duration
+	Rate   float64
 	Report func(PlaybackState, error)
 }
 
@@ -184,6 +186,8 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 		err = p.setRate(0)
 	case playbackResume:
 		err = p.setRate(1)
+	case playbackSetRate:
+		err = p.setRate(control.Rate)
 	case playbackFastForward, playbackRewind:
 		restore := p.scanRestore
 		if restore == nil {
@@ -247,6 +251,11 @@ func remoteTimeOption(command map[string]any, key string, fallback time.Duration
 	return time.Duration(seconds * float64(time.Second)), true
 }
 
+// MediaRemote encodes both the skip interval and playback rate as floats.
+func positiveRemoteFloat(value float64) bool {
+	return float32(value) > 0 && value <= math.MaxFloat32
+}
+
 // AirPlaySender's APMediaRemoteCommandSinkHandleAPCommand translates legacy
 // four-character commands to the same IDs as modern MediaRemote commands.
 func mediaRemoteControl(command map[string]any) PlaybackControl {
@@ -298,6 +307,11 @@ func mediaRemoteControl(command map[string]any) PlaybackControl {
 				delta = -delta
 			}
 			return PlaybackControl{Action: PlaybackSeek, SeekBy: delta}
+		}
+	case "19":
+		params, _ := command["params"].(map[string]any)
+		if rate, ok := plistNumericValue(params["kMRMediaRemoteOptionPlaybackRate"]); ok && positiveRemoteFloat(rate) {
+			return PlaybackControl{Action: playbackSetRate, Rate: rate}
 		}
 	case "24":
 		position, ok := remoteTimeOption(command, "kMRMediaRemoteOptionPlaybackPosition", 0)

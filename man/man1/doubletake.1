@@ -122,8 +122,8 @@ Play an HTTP or HTTPS media URL directly on a compatible AirPlay receiver.
 The receiver fetches and decodes the media. Supports progressive media and
 HLS URLs ending in .m3u8 or .m3u. Run in the foreground.
 In a terminal, Space or p toggles playback, Left and Right seek 10 seconds,
-i shows playback status, and q stops. Seeking depends on the receiver and
-the media.
+i shows playback status, and q stops. The receiver can also request playback
+speed changes. Seeking and playback speed depend on the receiver and the media.
 .TP
 .B \-video-source \fISOURCE\fR
 Use \fBvirtual\fR to extend the desktop on a Wayland session with a
@@ -252,11 +252,21 @@ The remote reuses a saved PIN pairing or accepts a PIN shown on the TV with
 the \fBpair\fR command. Run \fBdoubletake remote \-help\fR for connection and
 credential options.
 .PP
-The commands are \fBpair\fR, \fBplay\fR, \fBpause\fR, \fBplay-pause\fR,
-\fBvolume-up\fR, \fBvolume-down\fR, \fBup\fR, \fBdown\fR, \fBleft\fR,
-\fBright\fR, \fBselect\fR, \fBback\fR, and \fBhome\fR. Without a command,
-use the arrow keys to move, Enter to select, b for Back, and h for Home.
-Space or p toggles playback, 9 lowers volume, 0 raises volume, and q exits.
+Use \fBplay\fR, \fBpause\fR, \fBplay-pause\fR, \fBstop\fR, \fBvolume-up\fR,
+or \fBvolume-down\fR to control playback. Use \fBnext\fR and \fBprevious\fR
+to change tracks, or \fBnext-chapter\fR and \fBprevious-chapter\fR to change
+chapters. The \fBshuffle\fR and \fBrepeat\fR commands cycle through the modes
+supported by the active app.
+.PP
+Use \fBskip-back\fR or \fBskip-forward\fR with a positive number of seconds,
+or \fBseek\fR with a position in seconds from the start. Fractional seconds
+are allowed. Use \fBrate\fR with a positive speed multiplier such as 1.5.
+.PP
+Navigate with \fBup\fR, \fBdown\fR, \fBleft\fR, \fBright\fR, \fBselect\fR,
+\fBback\fR, and \fBhome\fR. Without a command, use the arrow keys to move,
+Enter to select, b for Back, and h for Home. Space or p toggles playback,
+s stops it, n and N select the next and previous tracks, and [ and ] skip
+back and forward 10 seconds. Press 9 to lower volume, 0 to raise it, or q to exit.
 .PP
 Use \fBpair-companion\fR once to enable \fBwake\fR, \fBsleep\fR,
 \fBpower-status\fR, \fBswipe\fR \fIDIRECTION\fR, \fBtap\fR, and

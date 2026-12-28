@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -26,7 +27,9 @@ func runRemote(args []string) int {
 	backend := flags.String("cred-backend", "file", "Credential storage backend: file or keyring")
 	flags.Usage = func() {
 		fmt.Fprintln(flags.Output(), "Usage: doubletake remote -target HOST [flags] [COMMAND]")
-		fmt.Fprintln(flags.Output(), "Commands: pair, play, pause, play-pause, volume-up, volume-down")
+		fmt.Fprintln(flags.Output(), "Commands: pair, play, pause, play-pause, stop, volume-up, volume-down")
+		fmt.Fprintln(flags.Output(), "Tracks: next, previous, next-chapter, previous-chapter, shuffle, repeat")
+		fmt.Fprintln(flags.Output(), "Playback: skip-forward SECONDS, skip-back SECONDS, seek SECONDS, rate MULTIPLIER")
 		fmt.Fprintln(flags.Output(), "Navigation: up, down, left, right, select, back, home")
 		fmt.Fprintln(flags.Output(), "Companion: pair-companion, wake, sleep, power-status, swipe DIRECTION, tap, type TEXT, apps, launch BUNDLE_ID_OR_URL")
 		fmt.Fprintln(flags.Output(), "Leave COMMAND out to use the keyboard remote.")
@@ -40,20 +43,24 @@ func runRemote(args []string) int {
 	}
 	action := airplay.RemoteAction(flags.Arg(0))
 	companion, wantArgs := false, 1
+	var command *airplay.RemoteCommand
 	switch action {
 	case "":
 		wantArgs = 0
-	case "pair", airplay.RemotePlay, airplay.RemotePause, airplay.RemotePlayPause, airplay.RemoteVolumeUp, airplay.RemoteVolumeDown,
-		airplay.RemoteUp, airplay.RemoteDown, airplay.RemoteLeft, airplay.RemoteRight, airplay.RemoteSelect, airplay.RemoteBack, airplay.RemoteHome:
+	case "pair":
 	case "pair-companion", "wake", "sleep", "power-status", "tap", "apps":
 		companion = true
 	case "swipe", "type", "launch":
 		companion, wantArgs = true, 2
 	default:
-		fmt.Fprintf(os.Stderr, "doubletake remote: unknown command %q\n", action)
-		return 2
+		parsed, err := parseRemoteCommand(action, flags.Args()[1:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "doubletake remote: %v\n", err)
+			return 2
+		}
+		command = &parsed
 	}
-	if *host == "" || *port < 1 || *port > 65535 || *companionPort < 0 || *companionPort > 65535 || flags.NArg() != wantArgs {
+	if *host == "" || *port < 1 || *port > 65535 || *companionPort < 0 || *companionPort > 65535 || (command == nil && flags.NArg() != wantArgs) {
 		flags.Usage()
 		return 2
 	}
@@ -99,7 +106,7 @@ func runRemote(args []string) int {
 				fmt.Println("Apple TV remote paired.")
 			}
 		default:
-			err = controlAppleTV(ctx, target, store, action)
+			err = controlAppleTV(ctx, target, store, command)
 		}
 	}
 	if err != nil && ctx.Err() == nil && !errors.Is(err, context.Canceled) {
@@ -190,14 +197,29 @@ func readRemotePIN(ctx context.Context) (string, error) {
 	}
 }
 
-func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *airplay.CredentialStore, action airplay.RemoteAction) error {
+func parseRemoteCommand(action airplay.RemoteAction, args []string) (airplay.RemoteCommand, error) {
+	switch len(args) {
+	case 0:
+		return airplay.NewRemoteCommand(action)
+	case 1:
+		value, err := strconv.ParseFloat(args[0], 64)
+		if err != nil {
+			return airplay.RemoteCommand{}, fmt.Errorf("%s: invalid number %q", action, args[0])
+		}
+		return airplay.NewRemoteCommand(action, value)
+	default:
+		return airplay.RemoteCommand{}, fmt.Errorf("%s: too many arguments", action)
+	}
+}
+
+func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *airplay.CredentialStore, command *airplay.RemoteCommand) error {
 	remote, err := airplay.OpenAppleTVRemote(ctx, target, store)
 	if err != nil {
 		return err
 	}
 	defer remote.Close()
-	if action != "" {
-		return remote.Send(ctx, action)
+	if command != nil {
+		return remote.SendCommand(ctx, *command)
 	}
 
 	fd := int(os.Stdin.Fd())
@@ -206,7 +228,8 @@ func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *air
 		return err
 	}
 	defer term.Restore(fd, state)
-	fmt.Fprint(os.Stderr, "Arrows move · Enter select · b back · h home · Space/p play/pause · 9/0 volume · q quit\r\n")
+	fmt.Fprint(os.Stderr, "Arrows move · Enter select · b back · h home · 9/0 volume · q quit\r\n")
+	fmt.Fprint(os.Stderr, "Space/p play/pause · s stop · n/N next/previous · [/] skip back/forward 10s\r\n")
 
 	input := make(chan byte)
 	inputError := make(chan error, 1)
@@ -246,7 +269,12 @@ func controlAppleTV(ctx context.Context, target airplay.RemoteTarget, store *air
 			if action == "" {
 				continue
 			}
-			if err := remote.Send(ctx, action); err != nil {
+			if action == airplay.RemoteSkipBack || action == airplay.RemoteSkipForward {
+				err = remote.Send(ctx, action, 10)
+			} else {
+				err = remote.Send(ctx, action)
+			}
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "%s: %v\r\n", action, err)
 			}
 		}
@@ -292,6 +320,16 @@ func (k *remoteKeyboard) read(key byte) (airplay.RemoteAction, bool) {
 		return "", true
 	case ' ', 'p':
 		return airplay.RemotePlayPause, false
+	case 's':
+		return airplay.RemoteStop, false
+	case 'n':
+		return airplay.RemoteNext, false
+	case 'N':
+		return airplay.RemotePrevious, false
+	case '[':
+		return airplay.RemoteSkipBack, false
+	case ']':
+		return airplay.RemoteSkipForward, false
 	case '9':
 		return airplay.RemoteVolumeDown, false
 	case '0':

@@ -208,7 +208,8 @@ doubletake -target 192.168.1.77 -play-url 'https://example.net/clip.mp4'
 This mode supports direct HTTP(S) media URLs, including `.m3u8` HLS.
 The receiver fetches and decodes the media. In a terminal, **Space** or
 **p** toggles playback, **←** and **→** seek 10 seconds, **i** shows playback
-status, and **q** stops. Seeking depends on the receiver and the media.
+status, and **q** stops. The receiver can also request playback speed changes.
+Seeking and playback speed depend on the receiver and the media.
 
 ```sh
 doubletake -target 192.168.1.77 -video-source ./clip.mp4
@@ -244,11 +245,22 @@ pairing or pair from the terminal with the PIN shown on the TV.
 doubletake remote -target apple-tv.local pair
 doubletake remote -target apple-tv.local
 doubletake remote -target apple-tv.local pause
+doubletake remote -target apple-tv.local skip-back 10
+doubletake remote -target apple-tv.local seek 62.5
+doubletake remote -target apple-tv.local rate 1.5
 ```
 
 Use the arrow keys to move, **Enter** to select, **b** for Back, and **h** for
-Home. **Space** or **p** toggles playback, **9** and **0** change volume, and
-**q** quits. Run `doubletake remote -help` for one-shot commands.
+Home. **Space** or **p** toggles playback and **s** stops it. Press **n** for
+the next track or **N** for the previous track. Use `[` and `]` to skip back
+or forward 10 seconds, **9** and **0** to change volume, and **q** to quit.
+
+For one-shot commands, `skip-back` and `skip-forward` take a positive number
+of seconds. `seek` takes a position in seconds from the start and `rate` takes
+a positive speed multiplier. Use `next`, `previous`, `next-chapter`, or
+`previous-chapter` to navigate media. `shuffle` and `repeat` cycle through
+the modes supported by the active app. Run `doubletake remote -help` for
+the full command list.
 
 Pair Companion Link once for power, trackpad, and keyboard controls:
 

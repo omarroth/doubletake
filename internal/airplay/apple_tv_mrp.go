@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,23 +27,45 @@ const (
 type RemoteAction string
 
 const (
-	RemotePlay       RemoteAction = "play"
-	RemotePause      RemoteAction = "pause"
-	RemotePlayPause  RemoteAction = "play-pause"
-	RemoteVolumeUp   RemoteAction = "volume-up"
-	RemoteVolumeDown RemoteAction = "volume-down"
-	RemoteUp         RemoteAction = "up"
-	RemoteDown       RemoteAction = "down"
-	RemoteLeft       RemoteAction = "left"
-	RemoteRight      RemoteAction = "right"
-	RemoteSelect     RemoteAction = "select"
-	RemoteBack       RemoteAction = "back"
-	RemoteHome       RemoteAction = "home"
+	RemotePlay            RemoteAction = "play"
+	RemotePause           RemoteAction = "pause"
+	RemotePlayPause       RemoteAction = "play-pause"
+	RemoteStop            RemoteAction = "stop"
+	RemoteNext            RemoteAction = "next"
+	RemotePrevious        RemoteAction = "previous"
+	RemoteShuffle         RemoteAction = "shuffle"
+	RemoteRepeat          RemoteAction = "repeat"
+	RemoteNextChapter     RemoteAction = "next-chapter"
+	RemotePreviousChapter RemoteAction = "previous-chapter"
+	RemoteSkipForward     RemoteAction = "skip-forward"
+	RemoteSkipBack        RemoteAction = "skip-back"
+	RemoteRate            RemoteAction = "rate"
+	RemoteSeek            RemoteAction = "seek"
+	RemoteVolumeUp        RemoteAction = "volume-up"
+	RemoteVolumeDown      RemoteAction = "volume-down"
+	RemoteUp              RemoteAction = "up"
+	RemoteDown            RemoteAction = "down"
+	RemoteLeft            RemoteAction = "left"
+	RemoteRight           RemoteAction = "right"
+	RemoteSelect          RemoteAction = "select"
+	RemoteBack            RemoteAction = "back"
+	RemoteHome            RemoteAction = "home"
 )
 
-func (r *AppleTVRemote) Send(ctx context.Context, action RemoteAction) error {
+// RemoteCommand describes a MediaRemote playback command or a HID button.
+type RemoteCommand struct {
+	playback    []byte
+	page, usage uint16
+}
+
+// NewRemoteCommand takes seconds for skips and seeks, a multiplier for rate,
+// and no value for buttons. Validate before opening a remote session.
+func NewRemoteCommand(action RemoteAction, values ...float64) (RemoteCommand, error) {
 	var command uint64
+	var options []byte
 	var page, usage uint16
+	// These are MRSendCommandMessageProtobuf IDs. AirPlay's reverse
+	// modernMediaRemoteCommand uses a different numbering scheme.
 	switch action {
 	case RemotePlay:
 		command = 1
@@ -50,6 +73,42 @@ func (r *AppleTVRemote) Send(ctx context.Context, action RemoteAction) error {
 		command = 2
 	case RemotePlayPause:
 		command = 3
+	case RemoteStop:
+		command = 4
+	case RemoteNext:
+		command = 5
+	case RemotePrevious:
+		command = 6
+	case RemoteShuffle:
+		command = 7
+	case RemoteRepeat:
+		command = 8
+	case RemoteNextChapter:
+		command = 25
+	case RemotePreviousChapter:
+		command = 26
+	case RemoteSkipForward, RemoteSkipBack, RemoteRate:
+		if len(values) != 1 || !positiveRemoteFloat(values[0]) {
+			return RemoteCommand{}, fmt.Errorf("%s requires one positive number within range", action)
+		}
+		field := protowire.Number(5) // skipInterval
+		switch action {
+		case RemoteSkipForward:
+			command = 18
+		case RemoteSkipBack:
+			command = 19
+		case RemoteRate:
+			command, field = 20, 6 // playbackRate
+		}
+		options = protowire.AppendTag(nil, field, protowire.Fixed32Type)
+		options = protowire.AppendFixed32(options, math.Float32bits(float32(values[0])))
+	case RemoteSeek:
+		if len(values) != 1 || values[0] < 0 || math.IsNaN(values[0]) || math.IsInf(values[0], 0) {
+			return RemoteCommand{}, fmt.Errorf("%s requires one nonnegative finite position in seconds", action)
+		}
+		command = 45
+		options = protowire.AppendTag(nil, 9, protowire.Fixed64Type) // playbackPosition
+		options = protowire.AppendFixed64(options, math.Float64bits(values[0]))
 	case RemoteVolumeUp:
 		page, usage = 0x0c, 0xe9
 	case RemoteVolumeDown:
@@ -69,9 +128,27 @@ func (r *AppleTVRemote) Send(ctx context.Context, action RemoteAction) error {
 	case RemoteHome:
 		page, usage = 0x0c, 0x40
 	default:
-		return fmt.Errorf("unknown remote action %q", action)
+		return RemoteCommand{}, fmt.Errorf("unknown remote action %q", action)
 	}
-	return r.mrp.sendAction(ctx, command, page, usage)
+	if options == nil && len(values) != 0 {
+		return RemoteCommand{}, fmt.Errorf("%s takes no argument", action)
+	}
+	if command == 0 {
+		return RemoteCommand{page: page, usage: usage}, nil
+	}
+	inner := mrpVarint(nil, 1, command)
+	if options != nil {
+		inner = mrpBytes(inner, 2, options)
+	}
+	return RemoteCommand{playback: inner}, nil
+}
+
+func (r *AppleTVRemote) Send(ctx context.Context, action RemoteAction, values ...float64) error {
+	command, err := NewRemoteCommand(action, values...)
+	if err != nil {
+		return err
+	}
+	return r.SendCommand(ctx, command)
 }
 
 type remotePending struct {
@@ -125,14 +202,15 @@ func (p *remoteProtocol) initialize(ctx context.Context, pairingID string) error
 	return nil
 }
 
-func (p *remoteProtocol) sendAction(ctx context.Context, command uint64, page, usage uint16) error {
+func (r *AppleTVRemote) SendCommand(ctx context.Context, command RemoteCommand) error {
+	p := &r.mrp
 	p.commandMu.Lock()
 	defer p.commandMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if command != 0 {
-		result, err := p.exchange(ctx, mrpSendCommand, 6, mrpVarint(nil, 1, command))
+	if command.playback != nil {
+		result, err := p.exchange(ctx, mrpSendCommand, 6, command.playback)
 		if err != nil {
 			return err
 		}
@@ -141,9 +219,12 @@ func (p *remoteProtocol) sendAction(ctx context.Context, command uint64, page, u
 		}
 		return checkMRPCommandResult(result.commandResult)
 	}
+	if command.page == 0 {
+		return errors.New("empty remote command")
+	}
 	// Apple TV expects separate HID press and release events.
 	for _, down := range []bool{true, false} {
-		if err := p.send(mrpSendHIDEvent, 13, mrpBytes(nil, 1, remoteHIDEvent(page, usage, down)), ""); err != nil {
+		if err := p.send(mrpSendHIDEvent, 13, mrpBytes(nil, 1, remoteHIDEvent(command.page, command.usage, down)), ""); err != nil {
 			return err
 		}
 	}
@@ -329,7 +410,22 @@ func parseRemoteMessage(wire []byte) (remoteMessage, error) {
 	return m, nil
 }
 
+// MRSendCommandResultMessage can report errors directly or in commandResult.
+// Each nested status has a separate type field (2), which isn't an error.
+type mrpResultFields struct {
+	sendError, status, child protowire.Number
+}
+
 func checkMRPCommandResult(wire []byte) error {
+	return checkMRPResultFields(wire, []mrpResultFields{
+		{sendError: 1, status: 2, child: 6}, // MRSendCommandResultMessage
+		{sendError: 2, child: 3},            // MRSendCommandResult
+		{status: 1},                         // MRSendCommandResultStatus
+	})
+}
+
+func checkMRPResultFields(wire []byte, schema []mrpResultFields) error {
+	fields := schema[0]
 	for len(wire) > 0 {
 		field, kind, n := protowire.ConsumeTag(wire)
 		if n < 0 {
@@ -340,9 +436,25 @@ func checkMRPCommandResult(wire []byte) error {
 		if n < 0 {
 			return protowire.ParseError(n)
 		}
-		if (field == 1 || field == 2) && kind == protowire.VarintType {
+		switch {
+		case field == fields.child && kind == protowire.BytesType:
+			child, _ := protowire.ConsumeBytes(wire)
+			if err := checkMRPResultFields(child, schema[1:]); err != nil {
+				return err
+			}
+		case field == fields.sendError && kind == protowire.VarintType:
+			if code, _ := protowire.ConsumeVarint(wire); code != 0 {
+				reasons := [...]string{"", "application not found", "connection failed", "ignored",
+					"could not launch application", "timed out", "origin does not exist", "invalid options",
+					"no command handlers", "application not installed", "not supported"}
+				if code < uint64(len(reasons)) {
+					return fmt.Errorf("Apple TV rejected playback command: %s", reasons[code])
+				}
+				return fmt.Errorf("Apple TV rejected playback command (MRP send error %d)", code)
+			}
+		case field == fields.status && kind == protowire.VarintType:
 			if status, _ := protowire.ConsumeVarint(wire); status != 0 {
-				return fmt.Errorf("Apple TV rejected playback command (MRP result field %d, status %d)", field, status)
+				return fmt.Errorf("Apple TV rejected playback command (MRP handler status %d)", status)
 			}
 		}
 		wire = wire[n:]

@@ -11,6 +11,7 @@ import (
 	"net"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,12 +82,31 @@ func testRemoteSession(t *testing.T, skipRecord bool) {
 	}
 	defer remote.Close()
 	for _, action := range []RemoteAction{
-		RemotePlay, RemotePause, RemotePlayPause, RemoteVolumeUp, RemoteVolumeDown,
+		RemotePlay, RemotePause, RemotePlayPause, RemoteStop, RemoteNext, RemotePrevious,
+		RemoteShuffle, RemoteRepeat, RemoteNextChapter, RemotePreviousChapter,
+		RemoteVolumeUp, RemoteVolumeDown,
 		RemoteUp, RemoteDown, RemoteLeft, RemoteRight, RemoteSelect, RemoteBack, RemoteHome,
 	} {
 		if err := remote.Send(ctx, action); err != nil {
 			t.Fatalf("%s: %v", action, err)
 		}
+	}
+	for _, step := range []struct {
+		action RemoteAction
+		value  float64
+	}{
+		{RemoteSkipForward, 10.5}, {RemoteSkipBack, 5.25},
+		{RemoteRate, 1.5}, {RemoteSeek, 12.25}, {RemoteSeek, 0},
+	} {
+		if err := remote.Send(ctx, step.action, step.value); err != nil {
+			t.Fatalf("%s %g: %v", step.action, step.value, err)
+		}
+	}
+	if err := remote.Send(ctx, RemoteRate, 2); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("unsupported playback speed returned %v", err)
+	}
+	if err := remote.Send(ctx, RemotePause); err != nil {
+		t.Fatalf("pause after rejected command: %v", err)
 	}
 	if err := <-dataDone; err != nil {
 		t.Fatal(err)
@@ -99,6 +119,30 @@ func testRemoteSession(t *testing.T, skipRecord bool) {
 	remote.Close()
 	if err := <-serverDone; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMRPCommandResult(t *testing.T) {
+	for _, tc := range []struct {
+		wire string
+		ok   bool
+	}{
+		{"", true},
+		{"08001000", true},
+		{"0807", false},                 // invalid options
+		{"10001002", false},             // second legacy handler failed
+		{"320810001a0408001002", true},  // successful status with nonzero type
+		{"3202100a", false},             // nested send error
+		{"32081a0208001a02080a", false}, // second nested handler failed
+		{"32031a0108", false},           // truncated status
+	} {
+		wire, err := hex.DecodeString(tc.wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = checkMRPCommandResult(wire); (err == nil) != tc.ok {
+			t.Errorf("result %x returned %v, want success=%t", wire, err, tc.ok)
+		}
 	}
 }
 
@@ -246,6 +290,8 @@ func serveTestMRP(listener net.Listener, secret []byte, seed uint64, ready chan<
 	}{
 		{15, 20, "", 15}, {38, 42, "0802", 0}, {16, 21, "", 16},
 		{1, 6, "0801", 2}, {1, 6, "0802", 2}, {1, 6, "0803", 2},
+		{1, 6, "0804", 2}, {1, 6, "0805", 2}, {1, 6, "0806", 2},
+		{1, 6, "0807", 2}, {1, 6, "0808", 2}, {1, 6, "0819", 2}, {1, 6, "081a", 2},
 		{8, 13, "000c00e90001", 0}, {8, 13, "000c00e90000", 0}, {42, 0, "", 42},
 		{8, 13, "000c00ea0001", 0}, {8, 13, "000c00ea0000", 0}, {42, 0, "", 42},
 		{8, 13, "0001008c0001", 0}, {8, 13, "0001008c0000", 0}, {42, 0, "", 42},
@@ -255,6 +301,13 @@ func serveTestMRP(listener net.Listener, secret []byte, seed uint64, ready chan<
 		{8, 13, "000100890001", 0}, {8, 13, "000100890000", 0}, {42, 0, "", 42},
 		{8, 13, "000100860001", 0}, {8, 13, "000100860000", 0}, {42, 0, "", 42},
 		{8, 13, "000c00400001", 0}, {8, 13, "000c00400000", 0}, {42, 0, "", 42},
+		{1, 6, "081212052d00002841", 2},         // skip forward 10.5 s
+		{1, 6, "081312052d0000a840", 2},         // skip back 5.25 s
+		{1, 6, "08141205350000c03f", 2},         // rate 1.5
+		{1, 6, "082d1209490000000000802840", 2}, // seek to 12.25 s
+		{1, 6, "082d1209490000000000000000", 2}, // explicit zero
+		{1, 6, "081412053500000040", 2},         // unsupported rate 2
+		{1, 6, "0802", 2},
 	}
 	for i, exchange := range exchanges {
 		frame, wire, err := readTestMRP(channel)
@@ -295,7 +348,11 @@ func serveTestMRP(listener net.Listener, secret []byte, seed uint64, ready chan<
 		// Receiver notifications and requests can share the same encrypted channel.
 		response := mrpBytes(mrpVarint(nil, 1, exchange.reply), 2, []byte(message.id))
 		if exchange.reply == 2 {
-			response = mrpBytes(response, 7, nil)
+			var result []byte
+			if exchange.innerHex == "081412053500000040" {
+				result = []byte{0x32, 2, 0x10, 10} // commandResult.sendError = NotSupported
+			}
+			response = mrpBytes(response, 7, result)
 		}
 		var payload remotePayload
 		payload.Params.Data = protowire.AppendBytes(nil, response)
