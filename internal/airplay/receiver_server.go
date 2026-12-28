@@ -1828,12 +1828,7 @@ func (s *ReceiverServer) Stats() ReceiverStats {
 		FeedbackRequests:    s.stats.feedbackRequests.Load(),
 		TeardownRequests:    s.stats.teardownRequests.Load(),
 	}
-	s.mediaMu.Lock()
-	media := s.mediaTotals
-	for session := range s.activeMedia {
-		media.add(session.Snapshot())
-	}
-	s.mediaMu.Unlock()
+	media := s.mediaStats()
 	stats.EventConnections = media.EventConnections
 	stats.VideoConnections = media.VideoConnections
 	stats.VideoPackets = media.VideoPackets
@@ -1848,4 +1843,14 @@ func (s *ReceiverServer) Stats() ReceiverStats {
 	stats.TimingReplies = media.TimingReplies
 	stats.Playback = media.Playback
 	return stats
+}
+
+func (s *ReceiverServer) mediaStats() receiverMediaStats {
+	s.mediaMu.Lock()
+	media := s.mediaTotals
+	for session := range s.activeMedia {
+		media.add(session.Snapshot())
+	}
+	s.mediaMu.Unlock()
+	return media
 }

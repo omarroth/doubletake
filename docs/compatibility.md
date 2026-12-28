@@ -47,7 +47,7 @@ unavailable. Live bitrate adjustment requires a mutable encoder control.
 Vulkan remains a fallback because some encoder/driver combinations can crash
 on shutdown; use `-hwaccel none` to compare software encoding on affected systems.
 
-Automatic HEVC/high-resolution selection requires receiver support and a
+In GStreamer builds, automatic HEVC selection requires receiver support and a
 successful local NVENC 4K timing probe. Forced `-video-codec hevc` also permits
 x265. Explicit resolutions are fitted within receiver and codec limits.
 When a receiver updates its display dimensions during desktop mirroring,
@@ -125,7 +125,7 @@ xcrun lipo -create bin/native/darwin-arm64/doubletake bin/native/darwin-x86_64/d
 
 | Platform | Desktop video | System audio |
 | --- | --- | --- |
-| macOS 13+ | ScreenCaptureKit display capture and VideoToolbox. H.264 by default, with explicit HEVC available. | ScreenCaptureKit monitor route |
+| macOS 13+ | ScreenCaptureKit display capture and VideoToolbox. H.264 or HEVC, selected automatically. | ScreenCaptureKit monitor route |
 | Windows 10+ | Primary-display GDI capture and Media Foundation's software H.264 encoder. | WASAPI loopback |
 | Linux | Use the regular GStreamer build for Wayland or X11. | PulseAudio or PipeWire's PulseAudio service over its Unix socket |
 
@@ -135,11 +135,38 @@ use `-no-video` for audio-only playback, including through the daemon. These
 builds include ALAC. Receivers that require AAC-ELD need a build with an
 AAC-ELD encoder.
 
+On native macOS, `-video-codec auto` selects HEVC only when the receiver
+advertises it and the requested canvas can grow beyond the H.264 limit.
+Doubletake checks hardware VideoToolbox encoding with a synthetic 4K stream
+once per frame rate. If that check fails, or the live encoder loses hardware
+support or misses the automatic timing budget, it falls back to H.264.
+Use `-hwaccel none` to disable automatic HEVC. Explicit `-video-codec hevc`
+also allows software encoding.
+
 Some layered Windows overlays may be absent from the native desktop capture.
 
 The regular build covers custom file, HTTP and stdin playback, Linux video,
 and `-audio-source output`. It also provides the GStreamer video encoders for
 Windows hardware acceleration.
+
+### Testing an unpacked release
+
+The native CI jobs run the packaged executable against modern and UxPlay
+loopback receivers using synthetic video and audio. They check video framing,
+decryption, canvas size, audio RTP, NTP replies, modern event handling and
+shutdown on disconnect. A separate test sends native audio to a classic RAOP
+room and an AirPlay 2 room together, then removes the classic sink and checks
+that the second room keeps receiving audio.
+
+To run both tests from a source checkout on macOS or Windows, set
+`DOUBLETAKE_TEST_SENDER` to the absolute path of the unpacked executable and run
+
+```sh
+go test -tags no_gstreamer ./internal/airplay -run '^Test(PackagedSenderLoopback|NativeAudioTwoRooms)$' -count=1 -v
+```
+
+The tests require no desktop permissions. Screen recording, system audio
+capture and playback quality still need an interactive check.
 
 ## Audio
 

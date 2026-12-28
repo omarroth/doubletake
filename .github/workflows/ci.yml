@@ -280,7 +280,23 @@ jobs:
           grep -F "$expected_commit" <<< "$reported"
           cmp LICENSE bin/unpacked/LICENSE
           cmp COPYING.GPL bin/unpacked/COPYING.GPL
-          go test -tags no_gstreamer ./internal/airplay -run '^TestNativeDesktopPattern$' -count=1 -v
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export DOUBLETAKE_TEST_SENDER="$(cygpath -aw "$binary")"
+          else
+            export DOUBLETAKE_TEST_SENDER="$PWD/$binary"
+          fi
+          tests=(
+            NativeDesktopPattern NativeAutomaticVideo NativeHEVCProbe NativeHEVCHardwareFallback
+            PackagedSenderLoopback NativeAudioTwoRooms
+            RAOPProbesAdvertisedReceiverTimingPort AirPlay2AudioUsesConfiguredDigestPassword
+            AppleTVRemoteRoundTrip ReceiverURLPlayback ReceiverURLPlaybackReverse
+          )
+          pattern=$(IFS='|'; echo "${tests[*]}")
+          go test -tags no_gstreamer ./internal/airplay -count=1 -timeout 3m -v \
+            -run "^Test($pattern)$" | tee bin/native-tests.log
+          for name in "${tests[@]}"; do
+            grep -F -- "--- PASS: Test$name (" bin/native-tests.log
+          done
       - name: Verify the optional Windows AAC-ELD runtime
         if: runner.os == 'Windows'
         shell: bash
