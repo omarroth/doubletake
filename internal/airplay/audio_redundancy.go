@@ -75,6 +75,19 @@ func (s *audioREDSender) refill(now time.Time) {
 	s.updated = now
 }
 
+// A recovery copy can use spare capacity but must never wait for a new
+// burst window. The wire packet is immutable, including its original nonce.
+func (s *audioREDSender) repeat(as *AudioStream, limiter *audioSendBurstLimiter, old audioREDFrame) (int, error) {
+	if len(old.packet) > s.credit || limiter.reserveDelay(time.Now()) != 0 {
+		return 0, nil
+	}
+	if _, err := as.conn.WriteTo(old.packet, as.remoteAddr); err != nil {
+		return 0, err
+	}
+	s.credit -= len(old.packet)
+	return old.blocks, nil
+}
+
 func (s *audioREDSender) send(ctx context.Context, as *AudioStream, limiter *audioSendBurstLimiter, primary []byte, stamp uint32, seq uint16, lowHeadroom bool) (int, error) {
 	if err := limiter.wait(ctx); err != nil {
 		return 0, err
@@ -97,6 +110,22 @@ func (s *audioREDSender) send(ctx context.Context, as *AudioStream, limiter *aud
 		extra += cost
 	}
 	payload := composeAudioREDPayload(primary, stamp, history, as.maximumPlainAudioPayloadBytes())
+	// An oversized predecessor cannot travel inside this packet. At RTP
+	// timestamp rollover a decoder may discard the first low timestamp
+	// before it sees the recovered high one. Keep this one pair in media
+	// order when we would already send a recovery copy. The new packet
+	// has a reserved slot and low-headroom sends never enter this path.
+	covered := 0
+	if target > audioRedundancyCount && len(history) > 0 && payload[0] == audioDataPayloadType {
+		prev := history[len(history)-1]
+		if stamp < prev.rtpTime && stamp-prev.rtpTime == uint32(as.spf) {
+			var err error
+			covered, err = s.repeat(as, limiter, prev)
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
 	packet, embedded, err := as.sendAudioREDPacket(payload, primary, stamp, seq)
 	if err != nil {
 		return 0, err
@@ -108,18 +137,17 @@ func (s *audioREDSender) send(ctx context.Context, as *AudioStream, limiter *aud
 	// A large primary may leave no room for history, or exceed the
 	// ten-bit RED length itself on the next send. Walk back by payload
 	// count just like APMessageRingCopyNextBurst. Only bridge holes in
-	// the normal window, after the new audio, without delaying it.
-	covered := embedded
+	// the normal window.
+	covered += embedded
 	for target > audioRedundancyCount && covered < min(audioRedundancyCount, len(history)) {
-		old := history[len(history)-1-covered]
-		if len(old.packet) > s.credit || limiter.reserveDelay(time.Now()) != 0 {
-			break
-		}
-		if _, err := as.conn.WriteTo(old.packet, as.remoteAddr); err != nil {
+		n, err := s.repeat(as, limiter, history[len(history)-1-covered])
+		if err != nil {
 			return 0, err
 		}
-		s.credit -= len(old.packet)
-		covered += old.blocks
+		if n == 0 {
+			break
+		}
+		covered += n
 	}
 	if len(s.history) == maxAudioREDHistory {
 		copy(s.history, s.history[1:])

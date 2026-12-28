@@ -147,3 +147,49 @@ func TestAudioREDIgnoresIncompleteAndUnrelatedRepairs(t *testing.T) {
 		t.Fatal("unexpected per-receiver protection")
 	}
 }
+
+func TestAudioREDRolloverRepairOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name           string
+		stamp          uint32
+		previousSize   int
+		feedback, late bool
+		want           []uint16
+	}{
+		{"wrap", 128, 1416, true, false, []uint16{65535, 0}},
+		{"zero", 0, 1416, true, false, []uint16{65535, 0}},
+		{"ordinary", 5000, 1416, true, false, []uint16{0, 65535}},
+		{"embedded", 128, 100, true, false, []uint16{0}},
+		{"low headroom", 128, 1416, true, true, []uint16{0}},
+		{"no feedback", 128, 1416, false, false, []uint16{0}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := &recordingPacketConn{}
+			as := &AudioStream{conn: data, remoteAddr: &netUDPAddrForAudioTest, rfc2198: true, spf: 352}
+			var s audioREDSender
+			var limiter audioSendBurstLimiter
+			if _, err := s.send(context.Background(), as, &limiter, make([]byte, tt.previousSize), tt.stamp-352, 65535, false); err != nil {
+				t.Fatal(err)
+			}
+			if tt.feedback {
+				as.redFeedback.repaired(65535, 1, time.Now())
+			}
+			if _, err := s.send(context.Background(), as, &limiter, make([]byte, 100), tt.stamp, 0, tt.late); err != nil {
+				t.Fatal(err)
+			}
+			packets := data.packets[1:]
+			if len(packets) != len(tt.want) {
+				t.Fatalf("sent %d packets, want %d", len(packets), len(tt.want))
+			}
+			for i, seq := range tt.want {
+				if binary.BigEndian.Uint16(packets[i][2:4]) != seq || seq == 65535 && !bytes.Equal(packets[i], data.packets[0]) {
+					t.Fatalf("packet %d: expected sequence %d with original bytes", i, seq)
+				}
+			}
+			wantCredit := redBurstBytes - (len(tt.want)-1)*len(data.packets[0])
+			if s.credit != wantCredit {
+				t.Fatalf("credit %d want %d", s.credit, wantCredit)
+			}
+		})
+	}
+}
