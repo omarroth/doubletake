@@ -40,6 +40,9 @@ func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer reader.Close()
+			// The D-Bus handler runs on another goroutine. Pass it the
+			// descriptor value so it never calls Fd during test teardown.
+			remoteFD := dbus.UnixFD(reader.Fd())
 			if _, err := writer.WriteString("pipewire remote"); err != nil {
 				_ = writer.Close()
 				t.Fatal(err)
@@ -108,7 +111,7 @@ func TestWaylandPortalSelectsRequestedSource(t *testing.T) {
 				},
 				"OpenPipeWireRemote": func(_ dbus.ObjectPath, _ map[string]dbus.Variant) (dbus.UnixFD, *dbus.Error) {
 					opened.Store(true)
-					return dbus.UnixFD(reader.Fd()), nil
+					return remoteFD, nil
 				},
 			}
 			if err := service.ExportMethodTable(properties, portalObjectPath, "org.freedesktop.DBus.Properties"); err != nil {
