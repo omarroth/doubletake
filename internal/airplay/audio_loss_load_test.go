@@ -282,3 +282,61 @@ func TestVirtualPipeWireSinkCleanupAndMuteIndependence(t *testing.T) {
 		t.Fatalf("unloads = %d, want 1 after release", pulse.unloads)
 	}
 }
+
+func TestLiveAudioBacklog(t *testing.T) {
+	const spf = 352
+	for _, persistent := range []bool{false, true} {
+		t.Run(map[bool]string{false: "drain", true: "stuck"}[persistent], func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			ctrl := newAudioTestControlConn()
+			ctrl.Close()
+			data := &recordingPacketConn{}
+			stream := &AudioStream{conn: data, ctrlConn: ctrl, remoteAddr: &netUDPAddrForAudioTest,
+				ctrlAddr: &netUDPAddrForAudioTest, ct: byte(AudioCodecALAC), spf: spf,
+				latencySamples: samplesFor44k1(85 * time.Millisecond)}
+			defer stream.Close()
+			var now atomic.Int64
+			base := time.Now()
+			now.Store(base.UnixNano())
+			reader := &simulatedLossLoadPCMReader{now: &now, base: base, spf: spf, maxSteps: 500,
+				onStep: func(step int) (time.Duration, error) {
+					if step == 0 {
+						return 0, nil
+					}
+					if persistent {
+						return 2 * time.Second, nil
+					}
+					// A scheduler stall leaves 240 frames queued. The source
+					// drains at a fixed host instant before live audio resumes.
+					if step <= 240 {
+						return time.Duration(241-step) * audioSamplesDuration(spf), nil
+					}
+					if step == 243 {
+						return 0, io.EOF
+					}
+					return 0, nil
+				}}
+			capture := &AudioCapture{codec: AudioCodecALAC, pcmFrames: reader, pcmPipe: reader, stopShared: func() { _ = reader.Close() }}
+			defer capture.Stop()
+			session := &MirrorSession{}
+			_, _, err := stream.playWithCursor(ctx, capture, audioPlayback{
+				now: func() time.Time { return time.Unix(0, now.Load()) }, clockAt: session.audioClockAt,
+				timingProtocol: timingProtocolNTP, initialSeq: 1, initialRTP: spf, keepStreamOpen: true, singleSend: true})
+			if persistent {
+				if err == nil || !strings.Contains(err.Error(), "persistent stale audio backlog") || reader.step <= 200 || reader.step >= 500 {
+					t.Fatalf("stuck source: step=%d err=%v", reader.step, err)
+				}
+				return
+			}
+			if !errors.Is(err, io.EOF) || len(data.packets) < 3 || len(data.packets) > 14 {
+				t.Fatalf("did not resume: packets=%d err=%v", len(data.packets), err)
+			}
+			for i, pkt := range data.packets {
+				if seq := int(pkt[2])<<8 | int(pkt[3]); seq != i+1 {
+					t.Fatalf("packet %d seq=%d", i, seq)
+				}
+			}
+		})
+	}
+}
