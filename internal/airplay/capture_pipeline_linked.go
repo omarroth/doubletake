@@ -511,7 +511,7 @@ func (p *linkedGStreamerPipeline) run(ctx context.Context, handle *C.DTGstPipeli
 
 func (p *linkedGStreamerPipeline) pump(sink *C.GstAppSink, writer *io.PipeWriter, ended <-chan struct{}) {
 	defer writer.Close()
-	received := false
+	received, draining := false, false
 	for {
 		var sample *C.GstSample
 		var mapped C.GstMapInfo
@@ -520,9 +520,16 @@ func (p *linkedGStreamerPipeline) pump(sink *C.GstAppSink, writer *io.PipeWriter
 			p.abort(fmt.Errorf("map GStreamer appsink buffer"))
 			return
 		case 0:
+			if draining {
+				return
+			}
 			select {
 			case <-ended:
-				return
+				// With wait-on-eos=false the final sample can arrive between
+				// an empty pull and this bus notification. Only trust an
+				// empty pull made after observing the end of the graph.
+				draining = true
+				continue
 			default:
 			}
 			if received && C.gst_app_sink_is_eos(sink) != 0 {

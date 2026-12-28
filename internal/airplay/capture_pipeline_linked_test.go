@@ -3,7 +3,11 @@
 package airplay
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -291,6 +295,35 @@ func TestLiveWaylandCanvas(t *testing.T) {
 			if found {
 				break
 			}
+		}
+	}
+}
+
+// A short clip can reach EOS while the first appsink pull is still pending.
+func TestLinkedShortAudioDrain(t *testing.T) {
+	if !hasGstElement("wavparse") {
+		t.Skip("requires GStreamer WAV parsing")
+	}
+	source := filepath.Join(t.TempDir(), "short.wav")
+	pcm := bytes.Repeat([]byte{1, 2, 3, 4, 5, 6}, 765)
+	writeBufferedAudioWAV(t, source, pcm)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for i := range 12 {
+		pipeline, err := launchAudioPipeline(ctx, []string{
+			"uridecodebin", "uri=" + strconv.Quote(mediaSourceURI(source)), "!", "audio/x-raw", "!", "audioconvert", "!", "audioresample", "!",
+			"audio/x-raw,rate=48000,channels=2,format=S24LE,layout=interleaved", "!", "fdsink", "fd=1",
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(pipeline.stdout)
+		pipeline.stdout.Close()
+		if decodeErr := <-pipeline.waitResult; decodeErr != nil {
+			t.Fatal(decodeErr)
+		}
+		if err != nil || !bytes.Equal(got, pcm) {
+			t.Fatalf("iteration %d read %d bytes, want %d, err=%v", i, len(got), len(pcm), err)
 		}
 	}
 }
