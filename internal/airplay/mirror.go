@@ -567,7 +567,7 @@ func (c *AirPlayClient) teardownMirrorSession(uri string, timeout time.Duration)
 	if c.conn == nil {
 		return fmt.Errorf("control connection is nil")
 	}
-	defer func() { c.rtspSession = "" }()
+	defer func() { c.rtspSession = rtspSession{} }()
 	deadline := time.Now().Add(timeout)
 	extraHeaders := map[string]string(nil)
 	if authHeader, ok := c.preemptiveAuthHeader("TEARDOWN", uri); ok {
@@ -1903,13 +1903,6 @@ func codecConfigNeedsSend(streamPrimed bool, latestSPS, latestPPS, sentSPS, sent
 	return !streamPrimed || !bytes.Equal(latestSPS, sentSPS) || !bytes.Equal(latestPPS, sentPPS)
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // h264Parser incrementally extracts NAL units from either Annex-B or length-prefixed AVC streams.
 type h264Parser struct {
 	buf []byte
@@ -2480,7 +2473,7 @@ func (s *MirrorSession) dataHeartbeatLoop(ctx context.Context) {
 // Send feedback immediately, even while capture is waiting for permission.
 // A receiver may decline this optional endpoint while continuing playback.
 func (s *MirrorSession) feedbackLoop(ctx context.Context) {
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(s.client.keepAliveInterval())
 	defer ticker.Stop()
 	for {
 		if err := s.sendFeedback(); err != nil {

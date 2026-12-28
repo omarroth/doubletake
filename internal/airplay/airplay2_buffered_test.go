@@ -141,6 +141,9 @@ func TestBufferedAudioLosslessPlayback(t *testing.T) {
 		}
 	}
 	defer session.Close()
+	if got := session.client.keepAliveInterval(); got != 500*time.Millisecond {
+		t.Fatalf("short buffered session interval = %v", got)
+	}
 	if transport, clock := session.PlayoutTransport(); transport != "airplay2-buffered-audio" || clock != "PTP" {
 		t.Fatalf("buffered playback negotiated %s with %s", transport, clock)
 	}
@@ -339,7 +342,7 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 		response := receiverOK(nil, "")
 		switch {
 		case stage == 0 && req.method == "SETUP":
-			response.headers = map[string]string{"Session": "buffer-token;timeout=60"}
+			response.headers = map[string]string{"Session": "buffer-token;timeout=1"}
 			if body["sourceVersion"] != airPlaySourceVersion || body["combinedGetInfoWithControlSetup"] != true {
 				return nil, errors.New("missing or incorrect buffered audio sourceVersion")
 			}
@@ -375,7 +378,11 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 				return nil, fmt.Errorf("unexpected extended peer list %v", peers)
 			}
 			response.body, err = plist.Marshal(map[string]any{"ClockID": uint64(43)}, plist.BinaryFormat)
-			// PTP packet exchange itself is covered by the dedicated clock tests.
+			stage++
+		case stage == 4 && req.method == "POST" && req.uri == "/feedback":
+			// Only signal PTP readiness once the sender has kept the session
+			// alive before the first media anchor. Real exchanges are covered
+			// by TestAirPlay2PTPAudioSharesClockAcrossRooms.
 			pool.mu.Lock()
 			clock := pool.clock
 			clock.mu.Lock()
@@ -383,7 +390,6 @@ func serveBufferedAudioFixture(ctx context.Context, server *ReceiverServer, conn
 			clock.exchanges[netip.MustParseAddr("127.0.0.1")] = ptpPeerExchange{clockID: 43, first: now.Add(-ptpClockLockInterval), last: now, count: 3}
 			clock.mu.Unlock()
 			pool.mu.Unlock()
-			stage++
 		case stage == 4 && req.method == "SETRATEANCHORTIME":
 			if plistInt(body["rate"]) != 1 || plistUint64(body["networkTimeTimelineID"]) != clockID ||
 				body["networkTimeFlags"] == nil || body["rtpTime"] != body["firstAudibleRTPTime"] {

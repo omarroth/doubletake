@@ -249,7 +249,7 @@ func (p *urlPlayback) postPlist(uri string, body map[string]any, headers map[str
 }
 
 func (p *urlPlayback) waitForQueue(ctx context.Context, ready <-chan struct{}, end, closed <-chan error) error {
-	feedback := time.NewTicker(2 * time.Second)
+	feedback := time.NewTicker(p.client.keepAliveInterval())
 	defer feedback.Stop()
 	timer := time.NewTimer(urlPlaybackStartWait)
 	defer timer.Stop()
@@ -481,7 +481,7 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 		return fmt.Errorf("URL playback rate: %w", err)
 	}
 
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(min(time.Second, p.client.keepAliveInterval()))
 	defer ticker.Stop()
 	started := false
 	deadline := time.Now().Add(urlPlaybackStartWait)

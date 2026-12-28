@@ -345,7 +345,7 @@ func TestMirrorDowngrade(t *testing.T) {
 func TestDirectAudioDowngrade(t *testing.T) {
 	downgrade := make(chan error, 1)
 	downgrade <- &SessionDowngradeError{ReasonCode: 4}
-	session := &AudioOnlySession{downgrade: downgrade}
+	session := &AudioOnlySession{failure: downgrade}
 	err := session.runAudioStream(context.Background(), func() {}, nil, func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() })
 	if reason, ok := err.(*SessionDowngradeError); !ok || reason.ReasonCode != 4 {
 		t.Fatalf("downgrade failure = %v", err)

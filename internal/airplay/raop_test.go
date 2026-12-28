@@ -1,7 +1,10 @@
 package airplay
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"net"
 	"testing"
 	"time"
 )
@@ -85,26 +88,6 @@ func TestRAOPMatchesLocalVolumeAndPreservesDaemonMute(t *testing.T) {
 	assertVolume(airPlayMutedVolumeDB)
 }
 
-func TestRAOPSessionTimeout(t *testing.T) {
-	for _, tc := range []struct {
-		header string
-		want   time.Duration
-	}{
-		{"abc", 20 * time.Second},
-		{"abc;timeout=60", 20 * time.Second},
-		{" abc ;extra=value; Timeout = 15 ", 7500 * time.Millisecond},
-		{"abc;timeout=1", 500 * time.Millisecond},
-		{"abc;timeout=0", 20 * time.Second},
-		{"abc;timeout=invalid", 20 * time.Second},
-		{"abc;timeout=99999999999999999999", 20 * time.Second},
-	} {
-		id, interval := parseRAOPSession(tc.header)
-		if id != "abc" || interval != tc.want {
-			t.Fatalf("%q yielded %q and %v, want abc and %v", tc.header, id, interval, tc.want)
-		}
-	}
-}
-
 func TestRAOPTransportPortOverflow(t *testing.T) {
 	if _, _, _, err := parseRAOPTransport("RTP/AVP/UDP;server_port=65536;control_port=5001"); err == nil {
 		t.Fatal("out-of-range media port was accepted")
@@ -112,5 +95,56 @@ func TestRAOPTransportPortOverflow(t *testing.T) {
 	data, control, timing, err := parseRAOPTransport("RTP/AVP/UDP;server_port=65535;control_port=5001;timing_port=65536")
 	if err != nil || data != 65535 || control != 5001 || timing != 0 {
 		t.Fatalf("unexpected transport %d/%d/%d, %v", data, control, timing, err)
+	}
+}
+
+func TestAudioSessionKeepAliveBeforeCapture(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, uri string
+		airPlay2          bool
+	}{
+		{"RAOP", "OPTIONS", "*", false},
+		{"AirPlay 2", "POST", "/feedback", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control, receiver := net.Pipe()
+			defer control.Close()
+			defer receiver.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			receiver.SetDeadline(deadline)
+			client := &AirPlayClient{conn: control}
+			client.rtspSession.update("room;timeout=1")
+			session := &AudioOnlySession{client: client, airPlay2: tc.airPlay2, rtspTimeout: time.Second, failure: make(chan error, 1)}
+			session.startKeepAlive(ctx)
+			reader := bufio.NewReader(receiver)
+			for _, status := range []int{200, 454} {
+				req, err := readRTSPTestRequest(reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if req.method != tc.method || req.uri != tc.uri || req.headers["session"] != "room" {
+					t.Fatalf("unexpected keepalive %+v", req)
+				}
+				if err := writeRTSPTestResponse(receiver, status, nil, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			select {
+			case <-session.keepAliveDone:
+			case <-ctx.Done():
+				t.Fatal("keepalive continued after session loss")
+			}
+			stopped := false
+			err := session.runAudioStream(ctx, func() { stopped = true }, nil, func(context.Context) error {
+				t.Error("started media after session loss")
+				return nil
+			})
+			var failure *HTTPStatusError
+			if !stopped || !errors.As(err, &failure) || failure.StatusCode != 454 {
+				t.Fatalf("capture stopped=%v, session error=%v", stopped, err)
+			}
+		})
 	}
 }

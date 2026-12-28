@@ -2093,7 +2093,7 @@ func TestMirrorFeedbackSessionLifecycle(t *testing.T) {
 			defer client.Close()
 			defer receiver.Close()
 			_ = receiver.SetDeadline(time.Now().Add(2 * time.Second))
-			session := &MirrorSession{client: &AirPlayClient{conn: client, rtspSession: "active"}, streamDone: make(chan struct{})}
+			session := &MirrorSession{client: &AirPlayClient{conn: client, rtspSession: rtspSession{id: "active"}}, streamDone: make(chan struct{})}
 			done := make(chan error, 1)
 			go func() {
 				if tc.name == "unsupported" {

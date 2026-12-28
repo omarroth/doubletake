@@ -37,7 +37,8 @@ type AudioOnlySession struct {
 	stream           *AudioStream
 	buffered         *bufferedAudioStream
 	bufferedControls <-chan PlaybackControl
-	downgrade        <-chan error
+	failure          chan error
+	keepAliveDone    chan struct{}
 	volumeEvents     *receiverVolumeEvents
 	timing           net.PacketConn
 	event            net.Conn
@@ -46,18 +47,17 @@ type AudioOnlySession struct {
 	headers          map[string]string
 	playback         audioPlayback
 
-	stopTiming        context.CancelFunc
-	releaseClock      func()
-	timingDone        <-chan struct{}
-	closeOnce         sync.Once
-	closeErr          error
-	mu                sync.Mutex
-	restore           *float64
-	matchedVolume     float64
-	volumeMatched     bool
-	canMatchVolume    bool
-	rtspTimeout       time.Duration
-	keepAliveInterval time.Duration
+	stopTiming     context.CancelFunc
+	releaseClock   func()
+	timingDone     <-chan struct{}
+	closeOnce      sync.Once
+	closeErr       error
+	mu             sync.Mutex
+	restore        *float64
+	matchedVolume  float64
+	volumeMatched  bool
+	canMatchVolume bool
+	rtspTimeout    time.Duration
 }
 
 // OpenRAOP negotiates ALAC and the advertised classic UDP transport.
@@ -197,8 +197,7 @@ func OpenRAOP(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig) (*
 	if err != nil {
 		return nil, fmt.Errorf("RAOP SETUP: %w", err)
 	}
-	session, keepAlive := parseRAOPSession(reply["session"])
-	if session == "" {
+	if client.rtspSession.id == "" {
 		return nil, errors.New("RAOP SETUP omitted the session identifier")
 	}
 	// Once the receiver reserves media resources, release them even when the
@@ -251,8 +250,9 @@ func OpenRAOP(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig) (*
 	}
 	owned = true
 	dbg("[RAOP] realtime media negotiated with NTP timing")
-	return &AudioOnlySession{
-		client: client, stream: stream, timing: timing, uri: uri, headers: headers, keepAliveInterval: keepAlive,
+	audio := &AudioOnlySession{
+		failure: make(chan error, 1),
+		client:  client, stream: stream, timing: timing, uri: uri, headers: headers,
 		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: canSetVolume,
 		playback: audioPlayback{
 			now: time.Now, timingProtocol: timingProtocolNTP,
@@ -264,7 +264,9 @@ func OpenRAOP(ctx context.Context, device AirPlayDevice, cfg AudioOnlyConfig) (*
 			},
 			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,
 		},
-	}, nil
+	}
+	audio.startKeepAlive(timingCtx)
+	return audio, nil
 }
 
 // Send the current volume after RECORD, before the first media packet.
@@ -308,27 +310,6 @@ func raopTXTContains(list, value string) bool {
 		}
 	}
 	return false
-}
-
-// Keep the usual 20-second OPTIONS cadence for long-lived sessions. For
-// shorter RTSP timeouts, leave half the advertised lifetime for a retry or
-// scheduling delays. The timeout parameter is never part of the session ID.
-func parseRAOPSession(header string) (string, time.Duration) {
-	id, params, _ := strings.Cut(header, ";")
-	interval := 20 * time.Second
-	for _, param := range strings.Split(params, ";") {
-		key, value, ok := strings.Cut(param, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(key), "timeout") {
-			continue
-		}
-		seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
-		if err == nil && seconds > 0 {
-			if half := time.Duration(seconds) * time.Second / 2; half < interval {
-				interval = half
-			}
-		}
-	}
-	return strings.TrimSpace(id), interval
 }
 
 func parseRAOPTransport(header string) (data, control, timing int, err error) {
@@ -415,6 +396,13 @@ func (s *AudioOnlySession) Stream(ctx context.Context, capture *AudioCapture) er
 }
 
 func (s *AudioOnlySession) runAudioStream(ctx context.Context, stopMedia func(), volume *capturedOutputVolume, play func(context.Context) error) error {
+	// A receiver can end the session while the caller is opening its source.
+	select {
+	case err := <-s.failure:
+		stopMedia()
+		return err
+	default:
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stopCapture := context.AfterFunc(ctx, stopMedia)
@@ -435,17 +423,9 @@ func (s *AudioOnlySession) runAudioStream(ctx context.Context, stopMedia func(),
 	}
 	mediaDone := make(chan error, 1)
 	go func() { mediaDone <- play(ctx) }()
-	interval := s.keepAliveInterval
-	if s.airPlay2 {
-		interval = 2 * time.Second
-	} else if interval <= 0 {
-		interval = 20 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
 		select {
-		case err := <-s.downgrade:
+		case err := <-s.failure:
 			cancel()
 			stopMedia()
 			<-mediaDone
@@ -458,19 +438,38 @@ func (s *AudioOnlySession) runAudioStream(ctx context.Context, stopMedia func(),
 			return ctx.Err()
 		case <-volumeTicks:
 			updateVolume()
-		case <-ticker.C:
-			method, uri := "OPTIONS", "*"
-			if s.airPlay2 {
-				method, uri = "POST", "/feedback"
-			}
-			if _, err := s.request(method, uri, "", nil); err != nil {
-				cancel()
-				stopMedia()
-				<-mediaDone
-				return fmt.Errorf("audio session keepalive: %w", err)
-			}
 		}
 	}
+}
+
+// The session can be idle while PTP locks, a capture starts, or playback
+// is paused. Keep control traffic independent of the media producer.
+func (s *AudioOnlySession) startKeepAlive(ctx context.Context) {
+	s.keepAliveDone = make(chan struct{})
+	interval := s.client.keepAliveInterval()
+	go func() {
+		defer close(s.keepAliveDone)
+		method, uri := "OPTIONS", "*"
+		if s.airPlay2 {
+			method, uri = "POST", "/feedback"
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if _, err := s.request(method, uri, "", nil); err != nil {
+					select {
+					case s.failure <- fmt.Errorf("audio session keepalive: %w", err):
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
 }
 
 func (s *AudioOnlySession) request(method, uri, contentType string, body []byte) ([]byte, error) {
@@ -590,6 +589,7 @@ func (s *AudioOnlySession) SetReceiverVolume(db float64) error {
 func (s *AudioOnlySession) Close() error {
 	s.closeOnce.Do(func() {
 		s.stopTiming()
+		<-s.keepAliveDone
 		if s.timing != nil {
 			_ = s.timing.Close()
 		}

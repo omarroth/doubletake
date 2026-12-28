@@ -237,7 +237,7 @@ func (r *AppleTVRemote) request(method, uri string) error {
 
 func (r *AppleTVRemote) keepAlive(ctx context.Context) {
 	defer close(r.feedback)
-	ticker := time.NewTicker(2 * time.Second)
+	ticker := time.NewTicker(r.client.keepAliveInterval())
 	defer ticker.Stop()
 	for {
 		select {

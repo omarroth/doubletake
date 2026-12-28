@@ -392,10 +392,10 @@ type AirPlayClient struct {
 	cseq        atomic.Int64
 	info        *ReceiverInfo
 	PairKeys    *PairKeys
-	rtspSession string // Receiver-issued Session token, guarded by mu.
-	sessionID   string // X-Apple-Session-ID, set once per connection
-	PairingID   string // Our pairing identifier (UUID)
-	pairType    int    // X-Apple-HKP pairing type for the current exchange
+	rtspSession rtspSession // Receiver-issued session, guarded by mu.
+	sessionID   string      // X-Apple-Session-ID, set once per connection
+	PairingID   string      // Our pairing identifier (UUID)
+	pairType    int         // X-Apple-HKP pairing type for the current exchange
 	// pairingProtocol records the wire protocol that actually completed on this
 	// connection. It starts unset because feature flags choose only which
 	// protocol to probe first; a receiver may advertise HAP while implementing
@@ -576,7 +576,7 @@ func (c *AirPlayClient) Connect(ctx context.Context) error {
 		return fmt.Errorf("dial %s: %w", addr, err)
 	}
 	c.conn = conn
-	c.rtspSession = ""
+	c.rtspSession = rtspSession{}
 	return nil
 }
 
@@ -1099,27 +1099,73 @@ func (c *AirPlayClient) httpRequestWithHeadersTimeout(method, path, contentType 
 	if err == nil {
 		switch method {
 		case "SETUP":
-			id, _, _ := strings.Cut(respHeaders["session"], ";")
-			if id = strings.TrimSpace(id); id != "" {
-				c.rtspSession = id
-			}
+			c.rtspSession.update(respHeaders["session"])
 		case "TEARDOWN":
-			c.rtspSession = ""
+			c.rtspSession = rtspSession{}
 		}
 	}
 	return respBody, respHeaders, err
+}
+
+// APTransportKeepAliveControllerStandardCreate in 26C91 initializes the
+// timer to 2017 ms for both legacy OPTIONS and modern feedback requests.
+const standardKeepAliveInterval = 2017 * time.Millisecond
+
+type rtspSession struct {
+	id      string
+	timeout time.Duration
+}
+
+// A stream SETUP may repeat just the token. Keep the root SETUP timeout
+// unless the receiver supplies a new value or replaces the session.
+func (s *rtspSession) update(header string) {
+	id, params, _ := strings.Cut(header, ";")
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	if id != s.id {
+		*s = rtspSession{id: id}
+	}
+	var timeout time.Duration
+	for _, param := range strings.Split(params, ";") {
+		key, value, ok := strings.Cut(param, "=")
+		if !ok || !strings.EqualFold(strings.TrimSpace(key), "timeout") {
+			continue
+		}
+		seconds, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
+		if err == nil && seconds > 0 {
+			d := time.Duration(seconds) * time.Second
+			if timeout == 0 || d < timeout {
+				timeout = d
+			}
+		}
+	}
+	if timeout > 0 {
+		s.timeout = timeout
+	}
+}
+
+// Reserve half of a short session lifetime for scheduling and network delays.
+func (c *AirPlayClient) keepAliveInterval() time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if timeout := c.rtspSession.timeout; timeout > 0 {
+		return min(standardKeepAliveInterval, timeout/2)
+	}
+	return standardKeepAliveInterval
 }
 
 // Called with mu held, including during bounded failed-SETUP cleanup.
 // The receiver token takes precedence over the mirror RECORD UUID fallback.
 // X-Apple-Session-ID is a separate, application-level header.
 func (c *AirPlayClient) writeSessionHeaders(buf *bytes.Buffer, extraHeaders ...map[string]string) {
-	if c.rtspSession != "" {
-		fmt.Fprintf(buf, "Session: %s\r\n", c.rtspSession)
+	if c.rtspSession.id != "" {
+		fmt.Fprintf(buf, "Session: %s\r\n", c.rtspSession.id)
 	}
 	for _, headers := range extraHeaders {
 		for key, value := range headers {
-			if c.rtspSession != "" && strings.EqualFold(key, "Session") {
+			if c.rtspSession.id != "" && strings.EqualFold(key, "Session") {
 				continue
 			}
 			fmt.Fprintf(buf, "%s: %s\r\n", key, value)

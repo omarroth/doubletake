@@ -218,7 +218,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		go sendNTPTimingProbesWithClock(timingCtx, timing, client.sessionPeerHost(), timingPort, nowNTP)
 	}
 	volumeEvents := &receiverVolumeEvents{}
-	downgrade := make(chan error, 1)
+	failures := make(chan error, 1)
 	var bufferedControls chan PlaybackControl
 	addr := peer.AddrPort().Addr().Unmap()
 	timingPeer := newAudioTimingPeer(session, cfg.Buffered, addr)
@@ -229,7 +229,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		var remote playbackRemote
 		failPlayback := func(failure error) {
 			select {
-			case downgrade <- failure:
+			case failures <- failure:
 			default:
 			}
 		}
@@ -294,6 +294,24 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		if err := client.setAudioPeers(uri, info, localPeers, peer.IP, local.IP, timingPeer); err != nil {
 			return nil, err
 		}
+	}
+	audio := &AudioOnlySession{
+		client: client, stream: stream, buffered: buffered, timing: timing, event: event, uri: uri, airPlay2: true, releaseClock: releaseClock,
+		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: !cfg.Buffered,
+		bufferedControls: bufferedControls, failure: failures, volumeEvents: volumeEvents,
+		playback: audioPlayback{
+			now: time.Now, timingProtocol: timingProtocol, clockAt: clockAt,
+			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,
+		},
+	}
+	audio.startKeepAlive(timingCtx)
+	defer func() {
+		if !ready {
+			stopTiming()
+			<-audio.keepAliveDone
+		}
+	}()
+	if clock != nil {
 		timeout := 6 * time.Second
 		if cfg.Buffered {
 			timeout = 10 * time.Second
@@ -301,7 +319,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		lockCtx, cancelLock := context.WithTimeout(ctx, timeout)
 		defer cancelLock()
 		dbg("[AUDIO] PTP grandmaster %016x", clock.clockID)
-		if err := clock.waitPeerReady(lockCtx, addr, timingPeer, downgrade); err != nil {
+		if err := clock.waitPeerReady(lockCtx, addr, timingPeer, failures); err != nil {
 			if !errors.Is(err, context.DeadlineExceeded) || !timingPeer.canListenPassively() {
 				return nil, err
 			}
@@ -318,7 +336,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		}
 	}
 	select {
-	case failure := <-downgrade:
+	case failure := <-failures:
 		return nil, failure
 	default:
 	}
@@ -331,15 +349,7 @@ func OpenAirPlay2Audio(ctx context.Context, device AirPlayDevice, cfg AudioOnlyC
 		sessionType = "buffered"
 	}
 	dbg("[AUDIO] AirPlay 2 %s media negotiated with %s timing", sessionType, timingProtocol)
-	return &AudioOnlySession{
-		client: client, stream: stream, buffered: buffered, timing: timing, event: event, uri: uri, airPlay2: true, releaseClock: releaseClock,
-		stopTiming: stopTiming, timingDone: timingDone, rtspTimeout: 2 * time.Second, canMatchVolume: !cfg.Buffered,
-		bufferedControls: bufferedControls, downgrade: downgrade, volumeEvents: volumeEvents,
-		playback: audioPlayback{
-			now: time.Now, timingProtocol: timingProtocol, clockAt: clockAt,
-			initialRTP: initialRTP, initialSeq: initialSeq, singleSend: true,
-		},
-	}, nil
+	return audio, nil
 }
 
 // SETPEERSX carries the sender's serialized timing peer descriptors. The
