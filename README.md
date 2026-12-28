@@ -203,10 +203,16 @@ For receiver-native playback, give a compatible receiver a URL it can fetch:
 
 ```sh
 doubletake -target 192.168.1.77 -play-url 'https://example.net/clip.mp4'
+doubletake -target 192.168.1.77 -play-url 'https://example.net/clip.mp4' -play-start 1m30s -play-rate 1.25
 ```
 
-This mode supports direct HTTP(S) media URLs, including `.m3u8` HLS.
-The receiver fetches and decodes the media. In a terminal, **Space** or
+The receiver fetches and decodes direct HTTP(S) media URLs, including HLS.
+The second example starts 90 seconds into the clip at 1.25× speed. Use a
+duration such as `12.5s` for `-play-start`. Omit it to keep the receiver's
+default start point for a live stream. The speed defaults to 1× and Doubletake
+remembers the selected speed through pause and resume.
+
+In a terminal, **Space** or
 **p** toggles playback, **←** and **→** seek 10 seconds, **i** shows playback
 status, and **q** stops. The receiver can also request playback speed changes.
 Seeking and playback speed depend on the receiver and the media.

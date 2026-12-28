@@ -30,7 +30,16 @@ func TestReceiverURLPlaybackReverse(t *testing.T) {
 			}
 			defer client.Close()
 			done := make(chan error, 1)
-			go func() { done <- client.PlayURL(ctx, "https://example.invalid/movie.mp4", 0, 0) }()
+			go func() {
+				const source = "https://example.invalid/movie.mp4"
+				if mode == "events" {
+					done <- client.PlayURLWithOptions(ctx, source, 0, 0, URLPlaybackOptions{
+						Start: 12500 * time.Millisecond, Rate: 1.5,
+					})
+					return
+				}
+				done <- client.PlayURL(ctx, source, 0, 0)
+			}()
 			accept := func() net.Conn {
 				t.Helper()
 				deadline, _ := ctx.Deadline()
@@ -74,14 +83,24 @@ func TestReceiverURLPlaybackReverse(t *testing.T) {
 				if request.uri != uri || request.headers["x-apple-session-id"] != id {
 					t.Fatalf("got %s session %s, want %s session %s", request.uri, request.headers["x-apple-session-id"], uri, id)
 				}
+				if uri == "/play" {
+					var params map[string]any
+					if _, err := plist.Unmarshal(request.body, &params); err != nil {
+						t.Fatal(err)
+					}
+					if params["Start-Position"] != 0.0 || params["Start-Position-Seconds"] != nil {
+						t.Fatalf("unexpected classic start position %v", params)
+					}
+				}
 				_, err = fmt.Fprintf(controlConn, "RTSP/1.0 200 OK\r\nCSeq: %s\r\nContent-Length: %d\r\n\r\n%s", request.headers["cseq"], len(body), body)
 				if err != nil {
 					t.Fatal(err)
 				}
 			}
 			reply("/play", nil)
-			reply("/rate?value=1.000000", nil)
 			if mode == "events" {
+				reply("/scrub?position=12.500000", nil)
+				reply("/rate?value=1.500000", nil)
 				for _, state := range []string{"playing", "stopped"} {
 					body, err := plist.Marshal(map[string]any{"category": "video", "state": state}, plist.XMLFormat)
 					if err != nil {
@@ -100,6 +119,7 @@ func TestReceiverURLPlaybackReverse(t *testing.T) {
 					}
 				}
 			} else {
+				reply("/rate?value=1.000000", nil)
 				info, err := plist.Marshal(map[string]any{"duration": 10.0}, plist.BinaryFormat)
 				if err != nil {
 					t.Fatal(err)

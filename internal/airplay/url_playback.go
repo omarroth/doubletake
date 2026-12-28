@@ -47,6 +47,31 @@ func (c *AirPlayClient) PlayURL(ctx context.Context, source string, portMin, por
 // PlayURLWithControls serializes terminal and receiver controls with RTSP
 // keepalives on the same authenticated playback session.
 func (c *AirPlayClient) PlayURLWithControls(ctx context.Context, source string, portMin, portMax int, controls <-chan PlaybackControl) error {
+	return c.PlayURLWithOptions(ctx, source, portMin, portMax, URLPlaybackOptions{Rate: 1, Controls: controls})
+}
+
+// URLPlaybackOptions selects the initial playback position and positive speed
+// multiplier. A zero start leaves an HLS stream's default live position intact.
+type URLPlaybackOptions struct {
+	Start    time.Duration
+	Rate     float64
+	Controls <-chan PlaybackControl
+}
+
+func (o URLPlaybackOptions) Validate() error {
+	if o.Start < 0 {
+		return errors.New("URL playback start must be nonnegative")
+	}
+	if !positiveRemoteFloat(o.Rate) {
+		return errors.New("URL playback rate must be a positive finite multiplier within range")
+	}
+	return nil
+}
+
+func (c *AirPlayClient) PlayURLWithOptions(ctx context.Context, source string, portMin, portMax int, opts URLPlaybackOptions) error {
+	if err := opts.Validate(); err != nil {
+		return err
+	}
 	u, err := ParsePlaybackURL(source)
 	if err != nil {
 		return err
@@ -74,7 +99,9 @@ func (c *AirPlayClient) PlayURLWithControls(ctx context.Context, source string, 
 		uri:              fmt.Sprintf("rtsp://%s/%d", conn.LocalAddr().String(), rand.Uint32()),
 		uuid:             remoteUUID(),
 		media:            "file",
-		controls:         controls,
+		controls:         opts.Controls,
+		start:            opts.Start,
+		resumeRate:       opts.Rate,
 		receiverControls: make(chan PlaybackControl, 8),
 	}
 	if ext := strings.ToLower(path.Ext(u.Path)); ext == ".m3u8" || ext == ".m3u" {
@@ -119,7 +146,9 @@ type urlPlayback struct {
 	receiverControls chan PlaybackControl
 	queue            *playbackQueue
 	skipRecord       bool
+	start            time.Duration
 	rate             float64
+	resumeRate       float64
 	scanRestore      *float64
 }
 
@@ -232,19 +261,21 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 	if p.media == "streaming" {
 		invalidTime := map[string]int{"flags": 0, "value": 0, "epoch": 0, "timescale": 0}
 		item["timeToPausePlayback"], item["timeToPauseBuffering"] = invalidTime, invalidTime
-	} else {
-		item["Start-Position"] = map[string]int{"flags": 1, "value": 0, "epoch": 0, "timescale": 1_000_000_000}
+	}
+	if p.media != "streaming" || p.start > 0 {
+		// Video V2 moves the start time onto the item as a CMTime.
+		item["Start-Position"] = map[string]any{"flags": 1, "value": p.start.Nanoseconds(), "epoch": 0, "timescale": 1_000_000_000}
 	}
 	for _, command := range []map[string]any{
 		{"type": "insertPlayQueueItem", "item": item},
 		{"type": "setProperty", "property": "actionAtItemEnd", "value": 1},
-		{"type": "setRate", "rate": 1.0},
+		{"type": "setRate", "rate": p.resumeRate},
 	} {
 		if err := p.sendQueueCommand(command); err != nil {
 			return fmt.Errorf("URL playback %s: %w", command["type"], err)
 		}
 	}
-	p.rate = 1
+	p.rate = p.resumeRate
 	return p.waitForQueue(ctx, events.ready, events.end, eventClosed)
 }
 
@@ -493,8 +524,8 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	p.headers = withHeader(p.headers, "X-Apple-Session-ID", p.uuid)
 	body := map[string]any{"Content-Location": source}
 	if p.client.encrypted {
-		body["Start-Position-Seconds"], body["uuid"] = 0.0, p.uuid
-		body["mediaType"], body["streamType"], body["rate"] = p.media, 1, 1.0
+		body["Start-Position-Seconds"], body["uuid"] = p.start.Seconds(), p.uuid
+		body["mediaType"], body["streamType"], body["rate"] = p.media, 1, p.resumeRate
 	} else {
 		body["Start-Position"] = 0.0
 	}
@@ -504,7 +535,14 @@ func (p *urlPlayback) playLegacy(ctx context.Context, source string) error {
 	if p.cleanupMethod == "" {
 		p.cleanupMethod, p.cleanupURI = "POST", "/stop"
 	}
-	if err := p.setRate(1); err != nil {
+	// Classic /play uses a fraction of the item's duration. The duration
+	// isn't known here, so use the absolute /scrub endpoint for offsets.
+	if !p.client.encrypted && p.start > 0 {
+		if err := p.scrub(p.start.Seconds()); err != nil {
+			return fmt.Errorf("URL playback start: %w", err)
+		}
+	}
+	if err := p.setRate(p.resumeRate); err != nil {
 		return fmt.Errorf("URL playback rate: %w", err)
 	}
 

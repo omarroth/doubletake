@@ -125,6 +125,14 @@ In a terminal, Space or p toggles playback, Left and Right seek 10 seconds,
 i shows playback status, and q stops. The receiver can also request playback
 speed changes. Seeking and playback speed depend on the receiver and the media.
 .TP
+.B \-play-start \fIDURATION\fR
+Start \fB\-play-url\fR at a nonnegative offset such as 1m30s or 12.5s.
+Zero keeps the receiver's default starting point for HLS.
+.TP
+.B \-play-rate \fIMULTIPLIER\fR
+Set the initial speed for \fB\-play-url\fR to a positive multiplier such as
+1.25 (default 1). Pausing and resuming preserves the selected speed.
+.TP
 .B \-video-source \fISOURCE\fR
 Use \fBvirtual\fR to extend the desktop on a Wayland session with a
 compatible screencast portal. This source can also be set at daemon startup.

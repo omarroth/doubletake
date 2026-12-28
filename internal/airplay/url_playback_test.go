@@ -19,8 +19,26 @@ import (
 	"howett.net/plist"
 )
 
+func TestReceiverURLPlaybackOptions(t *testing.T) {
+	for _, opts := range []URLPlaybackOptions{
+		{Rate: 1, Start: -time.Second}, {Rate: -1}, {Rate: 0}, {Rate: math.NaN()},
+		{Rate: math.Inf(1)}, {Rate: 1e60}, {Rate: 1e-60},
+	} {
+		if err := opts.Validate(); err == nil {
+			t.Errorf("accepted invalid playback options %+v", opts)
+		}
+	}
+	for value, want := range map[float64]string{0: "0.000000", 1.25: "1.250000", 1e-9: "0.000000001", 2.123456789: "2.123456789"} {
+		if got := legacyPlaybackValue(value); got != want {
+			t.Errorf("legacy playback value %g = %q, want %q", value, got, want)
+		}
+	}
+}
+
 type urlPlaybackFixture struct {
 	name, file                         string
+	start                              time.Duration
+	initialRate                        float64
 	v2, control, skipRecord, downgrade bool
 	legacyInfo, rejectSeek, noReply    bool
 }
@@ -28,16 +46,22 @@ type urlPlaybackFixture struct {
 func TestReceiverURLPlayback(t *testing.T) {
 	for _, tc := range []urlPlaybackFixture{
 		{name: "Video V2 HLS", file: "/video.m3u8?token=a%2Bb", v2: true},
+		{name: "Video V2 HLS offset", file: "/video.m3u8", v2: true, start: 62500 * time.Millisecond, initialRate: 1.25},
+		{name: "Video V2 file offset", file: "/video.mp4", v2: true, start: 2*time.Minute + 123456789, initialRate: 0.75},
+		{name: "Video V2 file", file: "/video.mp4", v2: true},
 		{name: "legacy endpoint over HAP", file: "/video.mp4"},
 		{name: "Video V2 controls", file: "/video.m3u8", v2: true, control: true, skipRecord: true},
 		{name: "Video V2 seek rejected", file: "/video.m3u8", v2: true, control: true, rejectSeek: true},
 		{name: "Video V2 legacy status", file: "/video.m3u8", v2: true, control: true, legacyInfo: true},
 		{name: "Video V2 missing replies", file: "/video.m3u8", v2: true, control: true, legacyInfo: true, noReply: true},
-		{name: "legacy controls", file: "/video.mp4", control: true, skipRecord: true},
+		{name: "legacy controls", file: "/video.mp4", control: true, skipRecord: true, start: 6250 * time.Millisecond, initialRate: 1.25},
 		{name: "Video V2 downgrade", file: "/video.m3u8", v2: true, downgrade: true},
 		{name: "legacy downgrade", file: "/video.mp4", downgrade: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.initialRate == 0 {
+				tc.initialRate = 1
+			}
 			fetched := make(chan string, 1)
 			media := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				fetched <- req.URL.RequestURI()
@@ -89,9 +113,15 @@ func TestReceiverURLPlayback(t *testing.T) {
 			results := make(chan error, 4)
 			if tc.control {
 				controls = make(chan PlaybackControl)
-				go runURLPlaybackFixtureControls(ctx, controls, receiverPaused, results)
+				resumeRate := tc.initialRate
+				if tc.v2 {
+					resumeRate = 1.5 // Receiver selects a new rate before the pause.
+				}
+				go runURLPlaybackFixtureControls(ctx, controls, receiverPaused, results, resumeRate)
 			}
-			err = client.PlayURLWithControls(ctx, media.URL+tc.file, 0, 0, controls)
+			err = client.PlayURLWithOptions(ctx, media.URL+tc.file, 0, 0, URLPlaybackOptions{
+				Start: tc.start, Rate: tc.initialRate, Controls: controls,
+			})
 			if tc.downgrade {
 				var reason *SessionDowngradeError
 				if !errors.As(err, &reason) || reason.ReasonCode != 7 {
@@ -144,7 +174,7 @@ func TestReceiverURLPlayback(t *testing.T) {
 	}
 }
 
-func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- PlaybackControl, paused <-chan struct{}, results chan<- error) {
+func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- PlaybackControl, paused <-chan struct{}, results chan<- error, resumeRate float64) {
 	defer close(controls)
 	select {
 	case <-ctx.Done():
@@ -154,7 +184,7 @@ func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- Playback
 	for _, action := range []PlaybackAction{PlaybackToggle, PlaybackSeek, PlaybackStatus, PlaybackStop} {
 		control := PlaybackControl{Action: action, SeekBy: 10 * time.Second, Report: func(state PlaybackState, err error) {
 			if action == PlaybackStatus && err == nil &&
-				(!state.HasDuration || state.Duration != 60 || !state.HasPosition || state.Position != 32.5 || !state.HasRate || state.Rate != 1) {
+				(!state.HasDuration || state.Duration != 60 || !state.HasPosition || state.Position != 32.5 || !state.HasRate || state.Rate != resumeRate) {
 				err = fmt.Errorf("unexpected URL playback status %+v", state)
 			}
 			results <- err
@@ -312,27 +342,43 @@ func (tc urlPlaybackFixture) serve(ctx context.Context, server *ReceiverServer, 
 			case 0:
 				item, _ := command["item"].(map[string]any)
 				itemID, _ = item["uuid"].(string)
-				if itemID == "" || item["mediaType"] != "streaming" || item["Content-Location"] != source {
-					return fmt.Errorf("invalid HLS queue item %v", item)
+				mediaType := "streaming"
+				if tc.file == "/video.mp4" {
+					mediaType = "file"
+				}
+				if itemID == "" || item["mediaType"] != mediaType || item["Content-Location"] != source ||
+					item["rate"] != nil || item["Start-Position-Seconds"] != nil {
+					return fmt.Errorf("invalid queue item %v", item)
+				}
+				if mediaType == "streaming" && tc.start == 0 {
+					if item["Start-Position"] != nil {
+						return errors.New("forced a start position on default HLS playback")
+					}
+				} else {
+					stamp, _ := item["Start-Position"].(map[string]any)
+					if stamp["value"] == nil || plistUint64(stamp["value"]) != uint64(tc.start.Nanoseconds()) ||
+						plistInt(stamp["flags"]) != 1 || plistInt(stamp["timescale"]) != 1_000_000_000 || plistInt(stamp["epoch"]) != 0 {
+						return fmt.Errorf("invalid queue start time %v", stamp)
+					}
 				}
 			case 1:
 				if command["property"] != "actionAtItemEnd" || plistInt(command["value"]) != 1 {
 					return fmt.Errorf("invalid playback end policy %v", command)
 				}
 			case 2:
-				if startRate, _ := plistNumericValue(command["rate"]); startRate != 1 {
+				if startRate, _ := plistNumericValue(command["rate"]); startRate != tc.initialRate {
 					return fmt.Errorf("invalid playback rate %v", command)
 				}
 				if err := fetchURLPlaybackFixture(ctx, source); err != nil {
 					return err
 				}
-				rate = 1
+				rate = tc.initialRate
 				if err := startURLPlaybackFixtureEvents(event, itemID, receiverPaused != nil, downgrade); err != nil {
 					return err
 				}
 			case 4, 5, 6, 7, 8:
 				// Set speed, hold forward, restore speed, pause, resume.
-				want := []float64{1.5, 2, 1.5, 0, 1}[commandIndex-4]
+				want := []float64{1.5, 2, 1.5, 0, 1.5}[commandIndex-4]
 				if got, ok := plistNumericValue(command["rate"]); !ok || got != want {
 					return fmt.Errorf("rate command = %v, want %g", command, want)
 				}
@@ -366,11 +412,12 @@ func (tc urlPlaybackFixture) serve(ctx context.Context, server *ReceiverServer, 
 			if _, err := plist.Unmarshal(req.body, &play); err != nil {
 				return err
 			}
-			if play["Content-Location"] != source || play["Start-Position-Seconds"] == nil || req.headers["x-apple-session-id"] == "" {
+			if play["Content-Location"] != source || play["Start-Position-Seconds"] != tc.start.Seconds() ||
+				play["Start-Position"] != nil || play["rate"] != tc.initialRate || req.headers["x-apple-session-id"] == "" {
 				return fmt.Errorf("invalid legacy /play request %v", play)
 			}
 			stage++
-		case req.method == "POST" && req.uri == "/rate?value=1.000000" && !v2 && stage == 3:
+		case req.method == "POST" && req.uri == fmt.Sprintf("/rate?value=%f", tc.initialRate) && !v2 && stage == 3:
 			if err := fetchURLPlaybackFixture(ctx, source); err != nil {
 				return err
 			}
@@ -396,8 +443,8 @@ func (tc urlPlaybackFixture) serve(ctx context.Context, server *ReceiverServer, 
 			rate = 0
 			stage++
 			close(receiverPaused)
-		case req.method == "POST" && req.uri == "/rate?value=1.000000" && !v2 && stage == 5:
-			rate = 1
+		case req.method == "POST" && req.uri == fmt.Sprintf("/rate?value=%f", tc.initialRate) && !v2 && stage == 5:
+			rate = tc.initialRate
 			stage++
 		case req.method == "POST" && req.uri == "/scrub?position=42.500000" && !v2 && stage == 6:
 			stage++

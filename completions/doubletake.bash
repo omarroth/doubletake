@@ -28,7 +28,8 @@ _doubletake_complete_value()
         resolution|s) _doubletake_complete_words 'max 1280x720 1920x1080 2560x1440 3840x2160' ;;
         creds|socket) _filedir ;;
         video-source) _doubletake_complete_words 'virtual'; _filedir ;;
-        target|port|companion-port|code|device-id|fps|bitrate|target-latency-ms|port-range|play-url|x11-window-id|x11-window-name) ;;
+        play-rate) _doubletake_complete_words '0.5 0.75 1 1.25 1.5 2' ;;
+        target|port|companion-port|code|device-id|fps|bitrate|target-latency-ms|port-range|play-url|play-start|x11-window-id|x11-window-name) ;;
         pair|test|no-audio|no-video|debug|daemonize|no-cursor|version)
             if [[ $assigned != true ]]; then return 1; fi
             _doubletake_complete_words 'true false'
@@ -67,7 +68,7 @@ _doubletake()
             -audio-source|--audio-source|-bitrate|--bitrate|-code|--code|\
             -cred-backend|--cred-backend|-creds|--creds|-device-id|--device-id|\
             -fairplay-version|--fairplay-version|-fps|--fps|-hwaccel|--hwaccel|-port|--port|-port-range|--port-range|\
-            -play-url|--play-url|\
+            -play-url|--play-url|-play-start|--play-start|-play-rate|--play-rate|\
             -resolution|--resolution|-s|--s|-socket|--socket|-target|--target|\
             -target-latency-ms|--target-latency-ms|-video-codec|--video-codec|\
             -video-source|--video-source|-x11-window-id|--x11-window-id|-x11-window-name|--x11-window-name)
@@ -90,7 +91,7 @@ _doubletake()
     _doubletake_complete_flags \
         -audio-source -bitrate -code -cred-backend -creds -daemonize -debug \
         -device-id -fairplay-version -fps -h -help -hwaccel -no-audio -no-video -no-cursor -pair -port \
-        -play-url -port-range -resolution -s -socket -target -target-latency-ms -test \
+        -play-url -play-start -play-rate -port-range -resolution -s -socket -target -target-latency-ms -test \
         -version -video-codec -video-source -x11-window-id -x11-window-name
 }
 
@@ -126,7 +127,7 @@ _doubletake_remote()
     if [[ $options_done == false && $cur == -* ]]; then
         _doubletake_complete_flags -target -port -companion-port -device-id -creds -cred-backend -h -help
     else
-        _doubletake_complete_words 'pair play pause play-pause volume-up volume-down up down left right select back home pair-companion wake sleep power-status swipe tap type apps launch'
+        _doubletake_complete_words 'pair play pause play-pause stop next previous next-chapter previous-chapter shuffle repeat skip-forward skip-back seek rate volume-up volume-down up down left right select back home pair-companion wake sleep power-status swipe tap type apps launch'
     fi
 }
 

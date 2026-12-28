@@ -11,9 +11,10 @@ import (
 	"golang.org/x/term"
 )
 
-func playReceiverURL(ctx context.Context, client *airplay.AirPlayClient, source string, portMin, portMax int) error {
+func playReceiverURL(ctx context.Context, client *airplay.AirPlayClient, source string, portMin, portMax int, opts airplay.URLPlaybackOptions) error {
 	return withTerminalPlaybackControls(ctx, true, func(ctx context.Context, controls <-chan airplay.PlaybackControl) error {
-		return client.PlayURLWithControls(ctx, source, portMin, portMax, controls)
+		opts.Controls = controls
+		return client.PlayURLWithOptions(ctx, source, portMin, portMax, opts)
 	})
 }
 

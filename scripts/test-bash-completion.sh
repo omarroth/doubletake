@@ -73,6 +73,11 @@ complete_line _doubletake 'doubletake -debug ' doubletake -debug ''
 expect -hwaccel
 complete_line _doubletake 'doubletake --target-' doubletake --target-
 expect --target-latency-ms
+complete_line _doubletake 'doubletake -play-start 1m30s -play-' doubletake -play-start 1m30s -play-
+expect -play-url
+expect -play-rate
+complete_line _doubletake 'doubletake --play-rate=1.' doubletake --play-rate = 1.
+expect 1.5
 complete_line _doubletake 'doubletake -code secret' doubletake -code secret
 expect_empty
 complete_line _doubletake 'doubletake -- -' doubletake -- -
@@ -91,6 +96,10 @@ expect remote
 complete_line _doubletake 'doubletake remote -target apple-tv.local vol' doubletake remote -target apple-tv.local vol
 expect volume-up
 expect volume-down
+complete_line _doubletake 'doubletake remote -target apple-tv.local ' doubletake remote -target apple-tv.local ''
+for command in stop next previous next-chapter previous-chapter shuffle repeat skip-forward skip-back seek rate; do
+    expect "$command"
+done
 complete_line _doubletake 'doubletake remote --cred-backend=k' doubletake remote --cred-backend = k
 expect keyring
 complete_line _doubletake 'doubletake remote --device-' doubletake remote --device-

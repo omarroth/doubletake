@@ -147,6 +147,9 @@ func main() {
 	testMode := flag.Bool("test", false, "Use synthetic video instead of screen capture for debugging")
 	videoSource := flag.String("video-source", "", "Share an extended desktop (virtual), or play media from a file, HTTP(S) URL, or - for stdin")
 	playURL := flag.String("play-url", "", "Play an HTTP(S) URL directly on the AirPlay receiver")
+	var playOptions airplay.URLPlaybackOptions
+	flag.DurationVar(&playOptions.Start, "play-start", 0, "Start -play-url at this offset (e.g. 1m30s or 12.5s)")
+	flag.Float64Var(&playOptions.Rate, "play-rate", 1, "Playback speed multiplier for -play-url")
 	audioSource := flag.String("audio-source", string(airplay.DefaultAudioSource), "Desktop audio source: monitor (copy default output) or output (selectable doubletake output)")
 	noAudio := flag.Bool("no-audio", false, "Disable audio streaming")
 	noVideo := flag.Bool("no-video", false, "Stream audio only to a receiver with a supported audio endpoint")
@@ -170,6 +173,12 @@ func main() {
 	case airplay.FairPlayAuto, airplay.FairPlayV2, airplay.FairPlayV3:
 	default:
 		log.Fatal("invalid -fairplay-version: use 0, 2, or 3")
+	}
+	if err := playOptions.Validate(); err != nil {
+		log.Fatal(err)
+	}
+	if *playURL == "" && (playOptions.Start != 0 || playOptions.Rate != 1) {
+		log.Fatal("-play-start and -play-rate require -play-url")
 	}
 	if *playURL != "" {
 		if _, err := airplay.ParsePlaybackURL(*playURL); err != nil {
@@ -604,7 +613,7 @@ func main() {
 	}
 	log.Println("pairing complete")
 	if *playURL != "" {
-		if err := playReceiverURL(ctx, client, *playURL, portMin, portMax); err != nil && ctx.Err() == nil {
+		if err := playReceiverURL(ctx, client, *playURL, portMin, portMax, playOptions); err != nil && ctx.Err() == nil {
 			log.Fatal(err)
 		}
 		return

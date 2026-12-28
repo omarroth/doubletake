@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"sync/atomic"
 	"time"
 
@@ -128,13 +129,22 @@ func (p *urlPlayback) setRate(rate float64) error {
 	if p.queue != nil {
 		err = p.sendQueueCommand(map[string]any{"type": "setRate", "rate": rate})
 	} else {
-		_, _, err = p.client.rtspRequest("POST", fmt.Sprintf("/rate?value=%f", rate), "", nil, p.headers)
+		_, _, err = p.client.rtspRequest("POST", "/rate?value="+legacyPlaybackValue(rate), "", nil, p.headers)
 	}
 	if err == nil {
 		p.rate = rate
 		p.scanRestore = nil
 	}
 	return err
+}
+
+// Preserve the usual six decimal places without rounding a small positive
+// rate to zero (pause) or losing a more precise start time.
+func legacyPlaybackValue(value float64) string {
+	if math.Trunc(value*1e6) != value*1e6 {
+		return strconv.FormatFloat(value, 'f', -1, 64)
+	}
+	return strconv.FormatFloat(value, 'f', 6, 64)
 }
 
 func (p *urlPlayback) fetchPlaybackInfo() (map[string]any, error) {
@@ -198,6 +208,9 @@ func (p *urlPlayback) playbackInfo() (PlaybackState, any, error) {
 	state.HasRate = state.HasRate && !math.IsNaN(state.Rate) && !math.IsInf(state.Rate, 0)
 	if state.HasRate {
 		p.rate = state.Rate
+		if p.scanRestore == nil && positiveRemoteFloat(p.rate) {
+			p.resumeRate = p.rate
+		}
 	}
 	return state, info["seekableTimeRanges"], nil
 }
@@ -278,7 +291,11 @@ func (p *urlPlayback) seek(control PlaybackControl) error {
 		})
 		return err
 	}
-	_, _, err = p.client.rtspRequest("POST", fmt.Sprintf("/scrub?position=%f", position), "", nil, p.headers)
+	return p.scrub(position)
+}
+
+func (p *urlPlayback) scrub(position float64) error {
+	_, _, err := p.client.rtspRequest("POST", "/scrub?position="+legacyPlaybackValue(position), "", nil, p.headers)
 	return err
 }
 
@@ -295,16 +312,18 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 			break
 		}
 		if p.rate == 0 {
-			err = p.setRate(1)
+			err = p.setRate(p.resumeRate)
 		} else {
 			err = p.setRate(0)
 		}
 	case playbackPause:
 		err = p.setRate(0)
 	case playbackResume:
-		err = p.setRate(1)
+		err = p.setRate(p.resumeRate)
 	case playbackSetRate:
-		err = p.setRate(control.Rate)
+		if err = p.setRate(control.Rate); err == nil {
+			p.resumeRate = control.Rate
+		}
 	case playbackFastForward, playbackRewind:
 		restore := p.scanRestore
 		if restore == nil {
