@@ -117,7 +117,7 @@ type urlPlayback struct {
 	event            *eventChannel
 	controls         <-chan PlaybackControl
 	receiverControls chan PlaybackControl
-	queueHeaders     map[string]string
+	queue            *playbackQueue
 	skipRecord       bool
 	rate             float64
 	scanRestore      *float64
@@ -193,9 +193,18 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 		return errors.New("receiver did not provide a device ID for URL playback")
 	}
 	itemID := remoteUUID()
-	events := urlPlaybackEvents{sessionID: p.uuid, itemID: itemID, ready: make(chan struct{}), end: make(chan error, 1), controls: p.receiverControls}
+	requests, cancel := context.WithCancel(ctx)
+	defer cancel()
+	p.queue = &playbackQueue{itemID: itemID, done: requests.Done(), cancel: cancel}
+	events := urlPlaybackEvents{
+		sessionID: p.uuid, itemID: itemID, queue: p.queue, controls: p.receiverControls,
+		ready: make(chan struct{}), end: make(chan error, 1),
+	}
 	eventClosed := make(chan error, 1)
-	go func() { eventClosed <- serveEventRequests(ctx, p.event, events.receive) }()
+	go func() {
+		defer cancel()
+		eventClosed <- serveEventRequests(ctx, p.event, events.receive)
+	}()
 
 	if err := p.record(); err != nil {
 		return fmt.Errorf("URL playback RECORD: %w", err)
@@ -218,7 +227,7 @@ func (p *urlPlayback) playQueue(ctx context.Context, source string) error {
 		return errors.New("receiver did not return a URL playback stream ID")
 	}
 	events.streamID.Store(reply.Streams[0].ID)
-	p.queueHeaders = withHeader(p.headers, "X-Apple-StreamID", fmt.Sprint(reply.Streams[0].ID))
+	p.queue.headers = withHeader(p.headers, "X-Apple-StreamID", fmt.Sprint(reply.Streams[0].ID))
 	item := map[string]any{"uuid": itemID, "Content-Location": source, "mediaType": p.media}
 	if p.media == "streaming" {
 		invalidTime := map[string]int{"flags": 0, "value": 0, "epoch": 0, "timescale": 0}
@@ -312,6 +321,7 @@ type urlPlaybackEvents struct {
 	started   bool
 	controls  chan<- PlaybackControl
 	remote    playbackRemote
+	queue     *playbackQueue
 }
 
 func decodePlaybackEvent(request eventRequest) (map[string]any, error) {
@@ -358,6 +368,14 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 		if err != nil {
 			return err
 		}
+	}
+	if command["kind"] == "response" {
+		if events.queue != nil && events.matchesItem(command) {
+			events.queue.receive(command)
+		}
+		return nil
+	}
+	if request.path == "/command" {
 		if handled, err := handleMediaSessionEvent(command, events.finish); handled {
 			return err
 		}
@@ -366,15 +384,14 @@ func (events *urlPlaybackEvents) receive(request eventRequest, _ time.Time) erro
 			return nil
 		}
 	}
-	if events.ready != nil && command["kind"] != "response" {
+	if events.ready != nil {
 		events.playbackEvent(command)
 	}
 	return nil
 }
 
-// Apple's media control bridge flattens V2 item.uuid (or itemCurrent.uuid)
-// to uuid, playbackState.name to state, and notification.name to type.
-func (events *urlPlaybackEvents) playbackEvent(command map[string]any) {
+// Apple's media control bridge flattens V2 item.uuid (or itemCurrent.uuid) to uuid.
+func (events *urlPlaybackEvents) matchesItem(command map[string]any) bool {
 	params, _ := command["params"].(map[string]any)
 	for _, fields := range []map[string]any{command, params} {
 		item, _ := fields["item"].(map[string]any)
@@ -383,11 +400,18 @@ func (events *urlPlaybackEvents) playbackEvent(command map[string]any) {
 		}
 		for _, source := range []map[string]any{item, fields} {
 			if id, _ := source["uuid"].(string); id != "" && !strings.EqualFold(id, events.itemID) {
-				return
+				return false
 			}
 		}
 	}
+	return true
+}
 
+func (events *urlPlaybackEvents) playbackEvent(command map[string]any) {
+	if !events.matchesItem(command) {
+		return
+	}
+	params, _ := command["params"].(map[string]any)
 	kind, _ := command["type"].(string)
 	name, _ := command["name"].(string)
 	if kind == "itemPlayedToEnd" || (kind == "notification" && name == "itemPlayedToEnd") {
@@ -441,6 +465,9 @@ func (events *urlPlaybackEvents) finish(err error) {
 	select {
 	case events.end <- err:
 	default:
+	}
+	if events.queue != nil {
+		events.queue.cancel()
 	}
 }
 

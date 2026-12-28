@@ -210,6 +210,9 @@ The receiver fetches and decodes the media. In a terminal, **Space** or
 **p** toggles playback, **←** and **→** seek 10 seconds, **i** shows playback
 status, and **q** stops. The receiver can also request playback speed changes.
 Seeking and playback speed depend on the receiver and the media.
+For AirPlay Video V2, Doubletake asks the receiver to confirm each seek.
+If confirmation is missing, check the position with **i** before seeking
+again. Doubletake can fall back to the older status endpoint automatically.
 
 ```sh
 doubletake -target 192.168.1.77 -video-source ./clip.mp4

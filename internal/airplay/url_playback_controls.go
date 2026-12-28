@@ -1,8 +1,11 @@
 package airplay
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"time"
 
 	"howett.net/plist"
@@ -40,17 +43,89 @@ type PlaybackState struct {
 	HasPosition, HasDuration, HasRate bool
 }
 
+// The RTSP loop issues one Video V2 request at a time. The event reader can
+// receive its completion before the receiver acknowledges the RTSP POST.
+type playbackQueue struct {
+	headers    map[string]string
+	itemID     string
+	nextID     uint64
+	legacyInfo bool
+	pending    atomic.Pointer[playbackRequest]
+	done       <-chan struct{}
+	cancel     context.CancelFunc
+}
+
+type playbackRequest struct {
+	id    uint64
+	kind  string
+	reply chan map[string]any
+}
+
+func (q *playbackQueue) receive(message map[string]any) {
+	req := q.pending.Load()
+	if req == nil || message["type"] != req.kind || plistUint64(message["messageID"]) != req.id {
+		return
+	}
+	// Never hold up event acknowledgements, including for duplicate replies.
+	select {
+	case req.reply <- message:
+	default:
+	}
+}
+
+var errPlaybackReplyTimeout = errors.New("receiver did not confirm Video V2 request")
+
+func (p *urlPlayback) requestQueueCommand(kind string, command map[string]any) (map[string]any, error) {
+	q := p.queue
+	select {
+	case <-q.done:
+		return nil, context.Canceled
+	default:
+	}
+	q.nextID++
+	req := &playbackRequest{id: q.nextID, kind: kind, reply: make(chan map[string]any, 1)}
+	command["type"], command["kind"], command["messageID"] = kind, "request", req.id
+	q.pending.Store(req)
+	defer q.pending.Store(nil)
+	if err := p.sendQueueCommand(command); err != nil {
+		return nil, err
+	}
+	timer := time.NewTimer(min(time.Second, p.client.keepAliveInterval()))
+	defer timer.Stop()
+	select {
+	case <-q.done:
+		return nil, context.Canceled
+	case <-timer.C:
+		return nil, fmt.Errorf("%w: %s", errPlaybackReplyTimeout, kind)
+	case reply := <-req.reply:
+		if details, present := reply["error"]; present {
+			fields, _ := details.(map[string]any)
+			raw := fields["code"]
+			if raw == nil {
+				raw = fields["error"]
+			}
+			if _, ok := plistNumericValue(raw); !ok {
+				return nil, fmt.Errorf("receiver rejected Video V2 %s", kind)
+			}
+			if code := int32(plistInt(raw)); code != 0 {
+				return nil, fmt.Errorf("receiver rejected Video V2 %s with error code %d", kind, code)
+			}
+		}
+		return reply, nil
+	}
+}
+
 func (p *urlPlayback) sendQueueCommand(command map[string]any) error {
 	inner, err := plist.Marshal(command, plist.BinaryFormat)
 	if err != nil {
 		return err
 	}
-	return p.postPlist("/command", map[string]any{"params": map[string]any{"data": inner}}, p.queueHeaders)
+	return p.postPlist("/command", map[string]any{"params": map[string]any{"data": inner}}, p.queue.headers)
 }
 
 func (p *urlPlayback) setRate(rate float64) error {
 	var err error
-	if p.queueHeaders != nil {
+	if p.queue != nil {
 		err = p.sendQueueCommand(map[string]any{"type": "setRate", "rate": rate})
 	} else {
 		_, _, err = p.client.rtspRequest("POST", fmt.Sprintf("/rate?value=%f", rate), "", nil, p.headers)
@@ -62,20 +137,59 @@ func (p *urlPlayback) setRate(rate float64) error {
 	return err
 }
 
-func (p *urlPlayback) playbackInfo() (PlaybackState, any, error) {
+func (p *urlPlayback) fetchPlaybackInfo() (map[string]any, error) {
 	headers := p.headers
-	if p.queueHeaders != nil {
-		headers = p.queueHeaders
+	if q := p.queue; q != nil {
+		headers = q.headers
+		if !q.legacyInfo {
+			reply, err := p.requestQueueCommand("playbackInfo", map[string]any{})
+			if err == nil {
+				if info, ok := reply["info"].(map[string]any); ok {
+					return info, nil
+				}
+				return nil, errors.New("Video V2 playbackInfo response missing info")
+			}
+			// Older players may support queue commands but only expose
+			// status via GET. Never replay a seek or retry a broken stream.
+			if !canUseLegacyPlaybackInfo(err) {
+				return nil, err
+			}
+		}
 	}
 	body, _, err := p.client.rtspRequest("GET", "/playback-info", "", nil, headers)
 	if err != nil {
-		return PlaybackState{}, nil, fmt.Errorf("get URL playback state: %w", err)
+		return nil, fmt.Errorf("get URL playback state: %w", err)
 	}
 	var info map[string]any
 	if len(body) > 0 {
 		if _, err := plist.Unmarshal(body, &info); err != nil {
-			return PlaybackState{}, nil, fmt.Errorf("decode URL playback state: %w", err)
+			return nil, fmt.Errorf("decode URL playback state: %w", err)
 		}
+	}
+	if p.queue != nil && len(info) > 0 {
+		p.queue.legacyInfo = true
+	}
+	return info, nil
+}
+
+func canUseLegacyPlaybackInfo(err error) bool {
+	if errors.Is(err, errPlaybackReplyTimeout) {
+		return true
+	}
+	var status *HTTPStatusError
+	if errors.As(err, &status) && !hasIncompleteResponse(err) {
+		switch status.StatusCode {
+		case 400, 404, 405, 501:
+			return true
+		}
+	}
+	return false
+}
+
+func (p *urlPlayback) playbackInfo() (PlaybackState, any, error) {
+	info, err := p.fetchPlaybackInfo()
+	if err != nil {
+		return PlaybackState{}, nil, err
 	}
 	state := PlaybackState{}
 	state.Position, state.HasPosition = playbackSeconds(info, "position", "positionCMTime")
@@ -151,17 +265,18 @@ func (p *urlPlayback) seek(control PlaybackControl) error {
 	if err != nil {
 		return err
 	}
-	if p.queueHeaders != nil {
+	if p.queue != nil {
 		// The receiver's /scrub handler translates to an AirPlay Video V2
 		// seek request using a CMTime dictionary with a timescale of 10000.
 		const timescale = 10000
 		if position >= float64(math.MaxInt64)/timescale {
 			return fmt.Errorf("receiver playback position is out of range")
 		}
-		return p.sendQueueCommand(map[string]any{
-			"type": "seek", "kind": "request",
+		_, err = p.requestQueueCommand("seek", map[string]any{
+			"item": map[string]any{"uuid": p.queue.itemID},
 			"time": map[string]any{"value": int64(math.Round(position * timescale)), "timescale": timescale, "flags": 1, "epoch": 0},
 		})
+		return err
 	}
 	_, _, err = p.client.rtspRequest("POST", fmt.Sprintf("/scrub?position=%f", position), "", nil, p.headers)
 	return err
@@ -176,7 +291,9 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 	case PlaybackToggle:
 		// Refresh the rate so a change made on the TV is reflected in the
 		// next keyboard toggle. Older receivers may omit the rate.
-		_, _, _ = p.playbackInfo()
+		if _, _, err = p.playbackInfo(); hasIncompleteResponse(err) || errors.Is(err, context.Canceled) {
+			break
+		}
 		if p.rate == 0 {
 			err = p.setRate(1)
 		} else {
@@ -193,7 +310,9 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 		if restore == nil {
 			// A hold may start while paused or at a nonstandard playback speed.
 			// A direction change must preserve the original rate.
-			_, _, _ = p.playbackInfo()
+			if _, _, err = p.playbackInfo(); hasIncompleteResponse(err) || errors.Is(err, context.Canceled) {
+				break
+			}
 			rate := p.rate
 			restore = &rate
 		}
@@ -214,7 +333,7 @@ func (p *urlPlayback) control(control PlaybackControl) (stopped bool) {
 		state, _, err = p.playbackInfo()
 	case PlaybackStop:
 		stopped = true
-		if p.queueHeaders != nil {
+		if p.queue != nil {
 			err = p.sendQueueCommand(map[string]any{"type": "stop"})
 		} else {
 			_, _, err = p.client.rtspRequest("POST", "/stop", "", nil, p.headers)

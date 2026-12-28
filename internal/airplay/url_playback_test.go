@@ -19,18 +19,23 @@ import (
 	"howett.net/plist"
 )
 
+type urlPlaybackFixture struct {
+	name, file                         string
+	v2, control, skipRecord, downgrade bool
+	legacyInfo, rejectSeek, noReply    bool
+}
+
 func TestReceiverURLPlayback(t *testing.T) {
-	for _, tc := range []struct {
-		name, file                     string
-		v2                             bool
-		control, skipRecord, downgrade bool
-	}{
-		{"Video V2 HLS", "/video.m3u8?token=a%2Bb", true, false, false, false},
-		{"legacy endpoint over HAP", "/video.mp4", false, false, false, false},
-		{"Video V2 controls", "/video.m3u8", true, true, true, false},
-		{"legacy controls", "/video.mp4", false, true, true, false},
-		{"Video V2 downgrade", "/video.m3u8", true, false, false, true},
-		{"legacy downgrade", "/video.mp4", false, false, false, true},
+	for _, tc := range []urlPlaybackFixture{
+		{name: "Video V2 HLS", file: "/video.m3u8?token=a%2Bb", v2: true},
+		{name: "legacy endpoint over HAP", file: "/video.mp4"},
+		{name: "Video V2 controls", file: "/video.m3u8", v2: true, control: true, skipRecord: true},
+		{name: "Video V2 seek rejected", file: "/video.m3u8", v2: true, control: true, rejectSeek: true},
+		{name: "Video V2 legacy status", file: "/video.m3u8", v2: true, control: true, legacyInfo: true},
+		{name: "Video V2 missing replies", file: "/video.m3u8", v2: true, control: true, legacyInfo: true, noReply: true},
+		{name: "legacy controls", file: "/video.mp4", control: true, skipRecord: true},
+		{name: "Video V2 downgrade", file: "/video.m3u8", v2: true, downgrade: true},
+		{name: "legacy downgrade", file: "/video.mp4", downgrade: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fetched := make(chan string, 1)
@@ -64,7 +69,7 @@ func TestReceiverURLPlayback(t *testing.T) {
 				conn, err := server.listener.Accept()
 				if err == nil {
 					defer conn.Close()
-					err = serveURLPlaybackFixture(ctx, server, conn, event, tc.v2, tc.skipRecord, tc.downgrade, media.URL+tc.file, receiverPaused)
+					err = tc.serve(ctx, server, conn, event, media.URL+tc.file, receiverPaused)
 				}
 				done <- err
 			}()
@@ -104,9 +109,21 @@ func TestReceiverURLPlayback(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.control {
-				for range 4 {
+				for i := range 4 {
 					select {
 					case err := <-results:
+						if tc.noReply && i == 1 {
+							if !errors.Is(err, errPlaybackReplyTimeout) {
+								t.Fatalf("unconfirmed seek returned %v", err)
+							}
+							continue
+						}
+						if tc.rejectSeek && i == 1 {
+							if err == nil || !strings.Contains(err.Error(), "-11850") {
+								t.Fatalf("seek rejection returned %v", err)
+							}
+							continue
+						}
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -150,7 +167,8 @@ func runURLPlaybackFixtureControls(ctx context.Context, controls chan<- Playback
 	}
 }
 
-func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn net.Conn, eventListener net.Listener, v2, skipRecord, downgrade bool, source string, receiverPaused chan struct{}) error {
+func (tc urlPlaybackFixture) serve(ctx context.Context, server *ReceiverServer, conn net.Conn, eventListener net.Listener, source string, receiverPaused chan struct{}) error {
+	v2, skipRecord, downgrade := tc.v2, tc.skipRecord, tc.downgrade
 	_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
 	pairing, err := newReceiverPairingState(receiverPairingConfig{
 		identifier: server.identifier, privateKey: server.privateKey, controllers: server.controllers,
@@ -169,6 +187,7 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 	var rate float64
 	var skippedBack bool
 	var scanStep int
+	var messageID uint64
 	for {
 		req, err := readReceiverRequest(state.reader)
 		if err != nil {
@@ -210,6 +229,7 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			}
 		}
 		response := receiverOK(nil, "")
+		var completion map[string]any
 		switch {
 		case req.method == "SETUP" && stage == 0:
 			var root map[string]any
@@ -254,6 +274,37 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			if _, err := plist.Unmarshal(wrapper.Params.Data, &command); err != nil {
 				return err
 			}
+			if command["type"] == "playbackInfo" || command["type"] == "seek" {
+				messageID++
+				if command["kind"] != "request" || plistUint64(command["messageID"]) != messageID {
+					return fmt.Errorf("expected Video V2 request #%d, got %v", messageID, command)
+				}
+			}
+			if command["type"] == "playbackInfo" {
+				if tc.legacyInfo {
+					if messageID != 1 {
+						return errors.New("retried unsupported playbackInfo")
+					}
+					if !tc.noReply {
+						response = receiverError(501, errors.New("unsupported playbackInfo"))
+					}
+					break
+				}
+				// Require the event acknowledgement before replying to the POST.
+				reply := map[string]any{"kind": "response", "type": "playbackInfo", "messageID": messageID,
+					"info": map[string]any{
+						"position": map[string]any{"value": 325, "timescale": 10, "flags": 1},
+						"duration": 60.0, "rate": rate,
+						"seekableTimeRanges": []any{map[string]any{
+							"start":    map[string]any{"value": 1525, "timescale": 100, "flags": 1},
+							"duration": map[string]any{"value": 40, "timescale": 1, "flags": 1},
+						}},
+					}}
+				if err := sendURLPlaybackFixtureEvent(event, reply, true); err != nil {
+					return err
+				}
+				break
+			}
 			if command["type"] != commands[commandIndex] {
 				return fmt.Errorf("command #%d = %v, want %s", commandIndex, command, commands[commandIndex])
 			}
@@ -295,9 +346,18 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 					wantTicks = 152500 // 12.25s precedes the seekable window
 				}
 				stamp, _ := command["time"].(map[string]any)
-				if command["kind"] != "request" || plistInt(stamp["value"]) != wantTicks ||
+				item, _ := command["item"].(map[string]any)
+				if item["uuid"] != itemID || plistInt(stamp["value"]) != wantTicks ||
 					plistInt(stamp["timescale"]) != 10000 || plistInt(stamp["flags"]) != 1 {
 					return fmt.Errorf("invalid Video V2 seek %v", command)
+				}
+				// Unlike playbackInfo, seek completion follows the POST reply.
+				completion = map[string]any{"kind": "response", "type": "seek", "messageID": messageID}
+				if commandIndex == 9 && tc.noReply {
+					completion = nil
+				}
+				if commandIndex == 9 && tc.rejectSeek {
+					completion["error"] = map[string]any{"code": -11850}
 				}
 			}
 			commandIndex++
@@ -345,8 +405,8 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 			stage++
 		case req.method == "POST" && req.uri == "/feedback":
 		case req.method == "GET" && req.uri == "/playback-info" && receiverPaused != nil:
-			if v2 && req.headers["x-apple-streamid"] != "21" {
-				return errors.New("unrouted Video V2 playback-info request")
+			if v2 && (!tc.legacyInfo || messageID == 0 || req.headers["x-apple-streamid"] != "21") {
+				return errors.New("unexpected legacy playback-info request")
 			}
 			info := map[string]any{"position": 32.5, "duration": 60.0, "rate": rate}
 			if v2 {
@@ -378,6 +438,11 @@ func serveURLPlaybackFixture(ctx context.Context, server *ReceiverServer, conn n
 		}
 		if err := state.writeResponse(req, response); err != nil {
 			return err
+		}
+		if completion != nil {
+			if err := sendURLPlaybackFixtureEvent(event, completion, true); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -655,6 +720,9 @@ func TestReceiverURLPlaybackMediaEvents(t *testing.T) {
 	events.streamID.Store(21)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	requestCtx, cancelRequests := context.WithCancel(ctx)
+	defer cancelRequests()
+	events.queue = &playbackQueue{done: requestCtx.Done(), cancel: cancelRequests}
 	done := make(chan error, 1)
 	go func() { done <- serveEventRequests(ctx, channel, events.receive) }()
 
@@ -677,6 +745,23 @@ func TestReceiverURLPlaybackMediaEvents(t *testing.T) {
 		readEventTestResponse(t, reader, seq)
 	}
 	const route = "X-Apple-StreamID: 21"
+	req := &playbackRequest{id: 3, kind: "seek", reply: make(chan map[string]any, 1)}
+	events.queue.pending.Store(req)
+	reply := map[string]any{"kind": "response", "type": "seek", "messageID": 3}
+	send("X-Apple-StreamID: 22", reply, plist.BinaryFormat)
+	send("X-Apple-Session-ID: other", reply, plist.XMLFormat)
+	send(route, map[string]any{"kind": "response", "type": "seek", "messageID": 2}, plist.BinaryFormat)
+	send(route, map[string]any{"kind": "response", "type": "playbackInfo", "messageID": 3}, plist.BinaryFormat)
+	send(route, map[string]any{"kind": "response", "type": "seek", "messageID": 3, "uuid": "previous"}, plist.XMLFormat)
+	if len(req.reply) != 0 {
+		t.Fatal("unrelated response completed the pending seek")
+	}
+	send(route, reply, plist.XMLFormat)
+	send(route, reply, plist.BinaryFormat)
+	if len(req.reply) != 1 {
+		t.Fatal("seek did not receive its completion")
+	}
+	events.queue.pending.Store(nil)
 	end := map[string]any{"type": "itemPlayedToEnd", "uuid": "CURRENT"}
 	send("X-Apple-StreamID: 22", end, plist.BinaryFormat)
 	send("X-Apple-Session-ID: other", end, plist.XMLFormat)
@@ -696,6 +781,11 @@ func TestReceiverURLPlaybackMediaEvents(t *testing.T) {
 		t.Fatal("missing playback start")
 	}
 	send(route, end, plist.BinaryFormat)
+	select {
+	case <-events.queue.done:
+	default:
+		t.Fatal("terminal event did not cancel queue requests")
+	}
 	select {
 	case err := <-events.end:
 		if err != nil {
