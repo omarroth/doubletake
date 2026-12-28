@@ -365,6 +365,12 @@ func (as *AudioStream) applyPerformanceReport(report audioPerformanceReport) boo
 		}
 	}
 
+	if newTier < 0 {
+		newTier = 0
+	}
+	if newTier >= len(as.latencyTiers) {
+		newTier = len(as.latencyTiers) - 1
+	}
 	if newTier == oldTier {
 		as.mu.Unlock()
 		dbg("[AUDIO-DLM] report duration=%ds weighted-glitches=%.2f render-deadline=%dms tier=%d unchanged",
@@ -373,7 +379,7 @@ func (as *AudioStream) applyPerformanceReport(report audioPerformanceReport) boo
 	}
 	oldSamples := as.latencySamples
 	as.latencyTier = newTier
-	as.latencySamples = as.latencyTiers[newTier]
+	as.latencySamples = clampAdaptiveAudioSamples(as.latencyTiers[newTier], as.latencyTiers)
 	newSamples := as.latencySamples
 	as.performanceReports = nil
 	changedSignal := as.latencyChanged
@@ -407,7 +413,7 @@ func (as *AudioStream) restoreLatencyAfterSenderGlitch() bool {
 	}
 	oldSamples := as.latencySamples
 	as.latencyTier = 0
-	as.latencySamples = as.latencyTiers[0]
+	as.latencySamples = clampAdaptiveAudioSamples(as.latencyTiers[0], as.latencyTiers)
 	newSamples := as.latencySamples
 	as.performanceReports = nil
 	changedSignal := as.latencyChanged
@@ -422,6 +428,31 @@ func (as *AudioStream) restoreLatencyAfterSenderGlitch() bool {
 		}
 	}
 	return true
+}
+
+func clampAdaptiveAudioSamples(samples uint32, tiers []uint32) uint32 {
+	minBound := samplesFor44k1(minAdaptiveAudioLatency)
+	maxBound := samplesFor44k1(maxAdaptiveAudioLatency)
+	if len(tiers) > 0 {
+		safest := tiers[0]
+		lowest := tiers[len(tiers)-1]
+		if safest < maxBound {
+			maxBound = safest
+		}
+		if lowest > minBound {
+			minBound = lowest
+		}
+	}
+	if minBound > maxBound {
+		return maxBound
+	}
+	if samples < minBound {
+		return minBound
+	}
+	if samples > maxBound {
+		return maxBound
+	}
+	return samples
 }
 
 func plistNumericValue(value interface{}) (float64, bool) {

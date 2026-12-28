@@ -753,19 +753,14 @@ func main() {
 
 	// Start audio capture and streaming unless disabled.
 	if !*noAudio && session.HasAudio() {
-		audioCapture, err := airplay.StartAudioCaptureWithSource(ctx, *testMode, session.AudioCodec(), airplay.AudioSource(*audioSource))
-		if err != nil {
-			log.Printf("warning: audio capture failed: %v (continuing without audio)", err)
-		} else {
-			defer audioCapture.Stop()
-			go func() {
-				defer audioCapture.Stop()
-				if err := session.StreamAudio(ctx, audioCapture, session.AudioStream()); err != nil && ctx.Err() == nil {
-					log.Printf("audio streaming error: %v", err)
-				}
-			}()
-			log.Println("audio capture started")
-		}
+		go func() {
+			err := session.StreamAudioWithRecovery(ctx, func(acquireCtx context.Context) (*airplay.AudioCapture, error) {
+				return airplay.StartAudioCaptureWithSource(acquireCtx, *testMode, session.AudioCodec(), airplay.AudioSource(*audioSource))
+			}, session.AudioStream())
+			if err != nil && ctx.Err() == nil {
+				log.Printf("audio streaming error: %v", err)
+			}
+		}()
 	} else if !*noAudio {
 		log.Println("audio disabled (receiver did not provide audio ports)")
 	}

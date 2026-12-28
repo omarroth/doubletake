@@ -133,6 +133,28 @@ func (g *sharedAudioCodec) close() {
 	g.closed = true
 }
 
+func (g *sharedAudioCodec) recoverEncoder() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return fmt.Errorf("shared audio codec is closed")
+	}
+	if g.codec == AudioCodecAACELD {
+		if g.eld != nil {
+			g.eld.Close()
+			g.eld = nil
+		}
+		eld, err := newELDEncoder()
+		if err != nil {
+			return err
+		}
+		g.eld = eld
+	}
+	g.pcm = nil
+	g.haveRTP = false
+	return nil
+}
+
 func (g *sharedAudioCodec) encode(pcm []byte, position audioPCMFramePosition) ([]encodedAudioFrame, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -352,6 +374,11 @@ func (h *SharedAudioCapture) run(gen *sharedAudioGeneration) {
 		h.mu.Unlock()
 		for _, g := range groups {
 			frames, err := g.encode(pcm, position)
+			if err != nil {
+				if recErr := g.recoverEncoder(); recErr == nil {
+					frames, err = g.encode(pcm, position)
+				}
+			}
 			h.mu.Lock()
 			for s := range g.sinks {
 				if err != nil {

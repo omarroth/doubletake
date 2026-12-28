@@ -429,6 +429,7 @@ type MirrorSession struct {
 	audioStream           *AudioStream
 	mediaDataConn         net.Conn
 	noAudio               bool
+	audioRecoveryDelay    func(int) time.Duration
 	receiverVolumeDB      float64
 	receiverVolumeDBKnown bool
 	receiverVolumeMu      sync.Mutex

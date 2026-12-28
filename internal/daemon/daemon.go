@@ -1566,27 +1566,21 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 		videoDone <- session.StreamFrames(ctx, sink.AsCapture(), 0)
 	}()
 
-	// Start audio for this stream independently, but retain a completion channel
-	// so the stream worker does not outlive daemon shutdown.
-	var audioCapture *airplay.AudioCapture
+	// Start audio for this stream independently with audio-only recovery so
+	// capture stalls, encoder errors, or late-packet backlogs never interrupt video.
 	var audioDone chan error
 	if !d.cfg.NoAudio && session.HasAudio() {
-		var audioErr error
-		audioCapture, audioErr = d.audioCapture.AcquireWithPlayoutLead(ctx, d.cfg.TestMode, session.AudioCodec(), d.cfg.AudioSource, audioLead)
-		if audioErr != nil {
-			log.Printf("[daemon] audio capture failed: %v (continuing without audio)", audioErr)
-		} else {
-			audioDone = make(chan error, 1)
-			go func() {
-				defer audioCapture.Stop()
-				aerr := session.StreamAudio(ctx, audioCapture, session.AudioStream())
-				if aerr != nil && ctx.Err() == nil {
-					log.Printf("[daemon] audio streaming error for %s: %v", target, aerr)
-				}
-				audioDone <- aerr
-			}()
-			log.Printf("[daemon] audio capture started for %s", target)
-		}
+		audioDone = make(chan error, 1)
+		go func() {
+			aerr := session.StreamAudioWithRecovery(ctx, func(acquireCtx context.Context) (*airplay.AudioCapture, error) {
+				return d.audioCapture.AcquireWithPlayoutLead(acquireCtx, d.cfg.TestMode, session.AudioCodec(), d.cfg.AudioSource, audioLead)
+			}, session.AudioStream())
+			if aerr != nil && ctx.Err() == nil {
+				log.Printf("[daemon] audio streaming ended for %s: %v", target, aerr)
+			}
+			audioDone <- aerr
+		}()
+		log.Printf("[daemon] audio capture started for %s", target)
 	}
 
 	streamErr := <-videoDone
@@ -1605,9 +1599,6 @@ func (d *Daemon) connectAndStream(ctx context.Context, entry *activeStream, targ
 	d.mu.Unlock()
 	cleanup.run()
 
-	if audioCapture != nil {
-		audioCapture.Stop()
-	}
 	if audioDone != nil {
 		<-audioDone
 	}
