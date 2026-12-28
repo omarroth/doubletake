@@ -1079,19 +1079,29 @@ func (c *AirPlayClient) httpRequestWithHeadersTimeout(method, path, contentType 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	return c.httpRequestLocked(method, path, contentType, body, deadline, extraHeaders...)
+}
+
+// The caller holds mu. A timed request has one deadline across the write,
+// response and any Digest retry. Untimed requests retain the default read timeout.
+func (c *AirPlayClient) httpRequestLocked(method, path, contentType string, body []byte, deadline time.Time, extraHeaders ...map[string]string) ([]byte, map[string]string, error) {
+	headers := extraHeaders
 	if authHdr, ok := c.preemptiveAuthHeader(method, path); ok {
 		dbg("[HTTP] authenticating %s %s up front from the cached challenge", method, path)
-		extraHeaders = append(append([]map[string]string{}, extraHeaders...), map[string]string{"Authorization": authHdr})
+		headers = append(append([]map[string]string{}, extraHeaders...), map[string]string{"Authorization": authHdr})
 	}
 
-	respBody, respHeaders, err := c.httpRequestOnce(method, path, contentType, body, timeout, extraHeaders...)
-	var authHdr string
-	var retry bool
-	authHdr, retry, err = c.digestRetryHeader(method, path, respHeaders, err)
+	respBody, respHeaders, err := c.httpRequestOnce(method, path, contentType, body, deadline, headers...)
+	authHdr, retry, err := c.digestRetryHeader(method, path, respHeaders, err)
 	if retry {
 		dbg("[HTTP] 401 digest challenge on %s %s, retrying with credentials", method, path)
-		retry := append(append([]map[string]string{}, extraHeaders...), map[string]string{"Authorization": authHdr})
-		respBody, respHeaders, err = c.httpRequestOnce(method, path, contentType, body, timeout, retry...)
+		// Replace any cached challenge with the one the receiver just issued.
+		headers = append(append([]map[string]string{}, extraHeaders...), map[string]string{"Authorization": authHdr})
+		respBody, respHeaders, err = c.httpRequestOnce(method, path, contentType, body, deadline, headers...)
 		c.logIfAuthRejected(method, path, err)
 	}
 	// One control connection owns one media session. Only an accepted SETUP
@@ -1173,7 +1183,7 @@ func (c *AirPlayClient) writeSessionHeaders(buf *bytes.Buffer, extraHeaders ...m
 	}
 }
 
-func (c *AirPlayClient) httpRequestOnce(method, path, contentType string, body []byte, timeout time.Duration, extraHeaders ...map[string]string) ([]byte, map[string]string, error) {
+func (c *AirPlayClient) httpRequestOnce(method, path, contentType string, body []byte, deadline time.Time, extraHeaders ...map[string]string) ([]byte, map[string]string, error) {
 	seq := c.cseq.Add(1)
 
 	var buf bytes.Buffer
@@ -1197,12 +1207,26 @@ func (c *AirPlayClient) httpRequestOnce(method, path, contentType string, body [
 		dbg("[HTTP] encrypted %d plaintext -> %d ciphertext bytes", plainLen, len(data))
 	}
 
-	if _, err := c.conn.Write(data); err != nil {
+	if !deadline.IsZero() {
+		if err := c.conn.SetWriteDeadline(deadline); err != nil {
+			return nil, nil, markIncompleteResponse(fmt.Errorf("set request write deadline: %w", err))
+		}
+	}
+	_, err := c.conn.Write(data)
+	if !deadline.IsZero() {
+		if clearErr := c.conn.SetWriteDeadline(time.Time{}); err == nil && clearErr != nil {
+			return nil, nil, markIncompleteResponse(fmt.Errorf("clear request write deadline: %w", clearErr))
+		}
+	}
+	if err != nil {
 		return nil, nil, markIncompleteResponse(fmt.Errorf("write request: %w", err))
 	}
 	dbg("[HTTP] wrote %d bytes to socket, waiting for response...", len(data))
 
-	return c.readHTTPResponseWithTimeout(timeout)
+	if deadline.IsZero() {
+		return c.readHTTPResponse()
+	}
+	return c.readHTTPResponseUntil(deadline)
 }
 
 // rawRequest sends a bare RTSP/1.0 request without X-Apple-Session-ID or HAP
@@ -1256,7 +1280,11 @@ func (c *AirPlayClient) readHTTPResponseWithTimeout(timeout time.Duration) ([]by
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	if err := c.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+	return c.readHTTPResponseUntil(time.Now().Add(timeout))
+}
+
+func (c *AirPlayClient) readHTTPResponseUntil(deadline time.Time) ([]byte, map[string]string, error) {
+	if err := c.conn.SetReadDeadline(deadline); err != nil {
 		return nil, nil, markIncompleteResponse(fmt.Errorf("set response read deadline: %w", err))
 	}
 	defer c.conn.SetReadDeadline(time.Time{})

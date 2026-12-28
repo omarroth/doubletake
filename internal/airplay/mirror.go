@@ -567,68 +567,12 @@ func (c *AirPlayClient) teardownMirrorSession(uri string, timeout time.Duration)
 	if c.conn == nil {
 		return fmt.Errorf("control connection is nil")
 	}
-	defer func() { c.rtspSession = rtspSession{} }()
-	deadline := time.Now().Add(timeout)
-	extraHeaders := map[string]string(nil)
-	if authHeader, ok := c.preemptiveAuthHeader("TEARDOWN", uri); ok {
-		extraHeaders = map[string]string{"Authorization": authHeader}
-	}
-
-	responseHeaders, responseConsumed, err := c.mirrorTeardownOnce(uri, extraHeaders, deadline)
-	if responseConsumed {
-		authHeader, retry, authErr := c.digestRetryHeader("TEARDOWN", uri, responseHeaders, err)
-		err = authErr
-		if retry {
-			_, responseConsumed, err = c.mirrorTeardownOnce(uri, withHeader(extraHeaders, "Authorization", authHeader), deadline)
-			c.logIfAuthRejected("TEARDOWN", uri, err)
-		}
-	}
-	if err != nil || !responseConsumed {
-		// net.Conn permits Close concurrently with blocked I/O. At this point the
-		// request has returned, but closing still isolates an incomplete response or
-		// receiver state which the rejected TEARDOWN did not release.
+	_, _, err := c.httpRequestLocked("TEARDOWN", uri, "", nil, time.Now().Add(timeout))
+	if err != nil {
+		c.rtspSession = rtspSession{}
 		_ = c.conn.Close()
 	}
 	return err
-}
-
-// mirrorTeardownOnce is the bounded counterpart of httpRequestOnce for
-// the single cleanup request above. The absolute deadline is shared by a
-// possible Digest retry.
-func (c *AirPlayClient) mirrorTeardownOnce(uri string, extraHeaders map[string]string, deadline time.Time) (map[string]string, bool, error) {
-	seq := c.cseq.Add(1)
-	var request bytes.Buffer
-	fmt.Fprintf(&request, "TEARDOWN %s RTSP/1.0\r\n", uri)
-	fmt.Fprintf(&request, "CSeq: %d\r\n", seq)
-	fmt.Fprintf(&request, "User-Agent: %s\r\n", airPlayUserAgent)
-	c.writeSessionHeaders(&request, extraHeaders)
-	fmt.Fprintf(&request, "Content-Length: 0\r\n\r\n")
-
-	data := request.Bytes()
-	if c.encrypted {
-		data = c.encrypt(data)
-	}
-	if err := c.conn.SetWriteDeadline(deadline); err != nil {
-		return nil, false, fmt.Errorf("set TEARDOWN write deadline: %w", err)
-	}
-	_, writeErr := c.conn.Write(data)
-	clearWriteErr := c.conn.SetWriteDeadline(time.Time{})
-	if writeErr != nil {
-		return nil, false, fmt.Errorf("write TEARDOWN: %w", writeErr)
-	}
-	if clearWriteErr != nil {
-		return nil, false, fmt.Errorf("clear TEARDOWN write deadline: %w", clearWriteErr)
-	}
-
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return nil, false, context.DeadlineExceeded
-	}
-	_, responseHeaders, err := c.readHTTPResponseWithTimeout(remaining)
-	if err != nil {
-		return responseHeaders, !hasIncompleteResponse(err), err
-	}
-	return responseHeaders, true, nil
 }
 
 func (c *AirPlayClient) closeUnsafeMirrorControlConnection() {
