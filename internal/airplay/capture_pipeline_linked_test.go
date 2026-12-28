@@ -131,12 +131,26 @@ func TestMain10MediaNegotiation(t *testing.T) {
 	}
 	session.events.info.Displays[0].HDRInfo = hdr
 	enc = session.mediaEncoder(enc)
+	// Independently exercise a fixed 10-bit path without videoconvert.
+	// Main-only plugins must still encode the HDR source through the 8-bit path.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	probe := []string{"videotestsrc", "num-buffers=1", "!", "video/x-raw,format=I420_10LE,width=160,height=90,framerate=5/1",
+		"!", "x265enc", "tune=zerolatency", "!", "video/x-h265,profile=main-10", "!", "fakesink"}
+	hdrDepth := byte(2)
+	if err := probeGstPipeline(ctx, probe); err != nil {
+		if ctx.Err() != nil || enc.rawFormat != "I420" {
+			t.Fatalf("Main 10 probe failed with selected format %s: %v", enc.rawFormat, err)
+		}
+		t.Logf("checking 8-bit fallback on Main-only x265: %v", err)
+		hdrDepth = 0
+	}
 	for _, tc := range []struct {
 		caps  string
 		depth byte
 	}{
 		{"I420,colorimetry=bt709", 0},
-		{"I420_10LE,colorimetry=bt2100-pq", 2},
+		{"I420_10LE,colorimetry=bt2100-pq", hdrDepth},
 	} {
 		t.Run(tc.caps, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

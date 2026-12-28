@@ -112,9 +112,13 @@ func (s *MirrorSession) mediaEncoder(encoder encoderResult) encoderResult {
 	if s != nil && encoder.codec == VideoCodecHEVC && s.events.acceptsMain10() {
 		switch encoder.name {
 		case "x265enc":
-			encoder.rawFormat = "(string){I420,I420_10LE}"
+			if supportsGstMain10(encoder.name, "I420_10LE") {
+				encoder.rawFormat = "(string){I420,I420_10LE}"
+			}
 		case "nvh265enc":
-			encoder.rawFormat = "(string){NV12,P010_10LE}"
+			if supportsGstMain10(encoder.name, "P010_10LE") {
+				encoder.rawFormat = "(string){NV12,P010_10LE}"
+			}
 		}
 	}
 	return encoder

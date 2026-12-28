@@ -64,6 +64,20 @@ static char *dt_gst_init(void) {
 	return message;
 }
 
+// Some x265 plugins list 10-bit input formats but only expose Main output.
+static int dt_gst_main10_encoder(const char *name, const char *format) {
+	GstElementFactory *factory = gst_element_factory_find(name);
+	if (!factory) return 0;
+	GstCaps *input = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, format, NULL);
+	GstCaps *output = gst_caps_new_simple("video/x-h265", "profile", G_TYPE_STRING, "main-10", NULL);
+	int supported = gst_element_factory_can_sink_any_caps(factory, input) &&
+		gst_element_factory_can_src_any_caps(factory, output);
+	gst_caps_unref(output);
+	gst_caps_unref(input);
+	gst_object_unref(factory);
+	return supported;
+}
+
 static int dt_gst_has_element(const char *name, const char *property) {
 	GstElementFactory *factory = gst_element_factory_find(name);
 	if (!factory) return 0;
@@ -375,6 +389,16 @@ func linkedOutputArguments(args []string, encoderName, sinkName string) ([]strin
 }
 
 func hasGstElement(name string) bool { return hasGstProperty(name, "") }
+
+func supportsGstMain10(name, format string) bool {
+	if initializeGStreamer() != nil {
+		return false
+	}
+	factory, raw := C.CString(name), C.CString(format)
+	defer C.free(unsafe.Pointer(factory))
+	defer C.free(unsafe.Pointer(raw))
+	return C.dt_gst_main10_encoder(factory, raw) != 0
+}
 
 func hasGstProperty(name, property string) bool {
 	if initializeGStreamer() != nil {
