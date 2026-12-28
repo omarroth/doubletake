@@ -298,7 +298,14 @@ int32_t dt_win_video_output(DTWinVideo *video, const void **data, uint32_t *size
         hr = IMFTransform_GetOutputAvailableType(video->encoder, 0, 0, &type);
         if (SUCCEEDED(hr)) hr = IMFTransform_SetOutputType(video->encoder, 0, type, 0);
         if (type) IMFMediaType_Release(type);
-        if (SUCCEEDED(hr)) return 2; // retry output using the newly negotiated type
+        if (SUCCEEDED(hr)) {
+            // The sequence header belongs to the old output type. Fetch the
+            // replacement from the encoder after its next successful sample.
+            CoTaskMemFree(video->configuration);
+            video->configuration = NULL;
+            video->configuration_size = 0;
+            return 2;
+        }
     }
     if (*size && !video->configuration) {
         IMFMediaType *type = NULL;

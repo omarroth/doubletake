@@ -170,7 +170,14 @@ func (s *windowsVideo) drain(encoder *C.DTWinVideo, origin time.Time, fps *int, 
 		if status < 0 {
 			return fmt.Errorf("read Media Foundation H.264: HRESULT 0x%08x", uint32(status))
 		}
-		if status == 2 && changes < 2 {
+		if status == 2 {
+			if changes >= 2 {
+				return fmt.Errorf("Media Foundation repeatedly changed the H.264 output type")
+			}
+			// A new output type invalidates both the native sequence header
+			// and the parameter sets cached for receivers joining midstream.
+			s.parameters = [2][]byte{}
+			_ = C.dt_win_keyframe(encoder)
 			changes++
 			continue
 		}
@@ -180,6 +187,7 @@ func (s *windowsVideo) drain(encoder *C.DTWinVideo, origin time.Time, fps *int, 
 		if length == 0 || length > maxVideoAccessUnitBytes || configLength > maxVideoAccessUnitBytes-length {
 			return fmt.Errorf("invalid Media Foundation H.264 access unit size %d", length)
 		}
+		changes = 0
 		frame := C.GoBytes(data, C.int(length))
 		idr, sps, pps := false, false, false
 		for _, nal := range splitAnnexBAccessUnit(frame) {
@@ -197,6 +205,9 @@ func (s *windowsVideo) drain(encoder *C.DTWinVideo, origin time.Time, fps *int, 
 		}
 		if idr && (!sps || !pps) {
 			if len(s.parameters[0]) != 0 && len(s.parameters[1]) != 0 {
+				if len(frame)+len(s.parameters[0])+len(s.parameters[1]) > maxVideoAccessUnitBytes {
+					return fmt.Errorf("Media Foundation H.264 frame and parameter sets exceed %d bytes", maxVideoAccessUnitBytes)
+				}
 				prefix := make([]byte, 0, len(frame)+len(s.parameters[0])+len(s.parameters[1]))
 				for _, parameter := range s.parameters {
 					prefix = append(prefix, parameter...)
