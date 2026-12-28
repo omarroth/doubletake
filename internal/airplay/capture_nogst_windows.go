@@ -82,17 +82,21 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 	}
 	started := make(chan error, 1)
 	go source.run(cfg, test, bitrate, started)
-	probe, done := context.WithTimeout(startup, captureStartupProbeTimeout(cfg.FPS))
-	defer done()
+	// A cold Media Foundation load can take several seconds on Windows
+	// Server. Start the frame deadline only once the encoder is ready.
+	openCtx, stopOpen := context.WithTimeout(startup, 10*time.Second)
+	defer stopOpen()
 	select {
 	case err := <-started:
 		if err != nil {
 			cancel()
 			return nil, err
 		}
-	case <-probe.Done():
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-openCtx.Done():
 		cancel()
-		return nil, probe.Err()
+		return nil, fmt.Errorf("initialize Media Foundation H.264 encoder: %w", openCtx.Err())
 	}
 	enc := encoderResult{name: "Media Foundation H.264", bitrateKbps: bitrate, codec: cfg.VideoCodec}
 	capture := &ScreenCapture{frames: source, runtime: source, cancel: cancel, waitCh: make(chan struct{}), format: captureFormat(cfg, enc)}
@@ -102,6 +106,8 @@ func startWindowsVideo(startup, lifetime context.Context, cfg CaptureConfig, tes
 		capture.waitErr = source.err
 		close(capture.waitCh)
 	}()
+	probe, done := context.WithTimeout(startup, captureStartupProbeTimeout(cfg.FPS))
+	defer done()
 	if err := probeVideoCaptureStartup(probe, capture, cfg.VideoCodec, true); err != nil {
 		capture.Stop()
 		return nil, fmt.Errorf("native Windows video startup: %w", err)
