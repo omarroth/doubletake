@@ -1357,6 +1357,10 @@ func (s *MirrorSession) audioClockAt(local time.Time) (timestamp, timelineID uin
 const (
 	minimumAudioSendLead        = 5 * time.Millisecond
 	maximumInitialCatchupFrames = 128
+	// A queued burst can contain seconds of audio but take milliseconds
+	// to drain. Bound recovery by elapsed time and guard frozen clocks.
+	liveDrainTimeout            = 2 * time.Second
+	maxLiveDrainFrames          = 2048
 	audioSendBurstWindow        = 5 * time.Millisecond
 	maximumAudioPacketsPerBurst = 12
 )
@@ -1430,6 +1434,17 @@ type audioPlayback struct {
 	initialRTP     uint32
 	initialSeq     uint16
 	singleSend     bool
+	keepStreamOpen bool
+}
+
+func audioRecoveryBackoff(attempt int) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt > 4 {
+		attempt = 4
+	}
+	return 250 * time.Millisecond * (1 << attempt)
 }
 
 // StreamAudio streams captured audio once the first video frame is sent.
@@ -1446,6 +1461,96 @@ func (s *MirrorSession) StreamAudio(ctx context.Context, capture *AudioCapture, 
 		ready: ready, now: now, clockAt: s.audioClockAt,
 		timingProtocol: s.timingProtocol, initialSeq: 1, initialRTP: uint32(stream.spf),
 	})
+}
+
+// StreamAudioWithRecovery keeps audio streaming across capture stalls,
+// encoder failures, and late-packet backlogs without interrupting video.
+func (s *MirrorSession) StreamAudioWithRecovery(ctx context.Context, acquire func(context.Context) (*AudioCapture, error), stream *AudioStream) error {
+	if stream == nil {
+		return nil
+	}
+	defer stream.Close()
+	if acquire == nil {
+		return fmt.Errorf("audio recovery: nil capture acquirer")
+	}
+	now := s.frameClockNow
+	if now == nil {
+		now = time.Now
+	}
+	backoffFor := s.audioRecoveryDelay
+	if backoffFor == nil {
+		backoffFor = audioRecoveryBackoff
+	}
+
+	nextSeq := uint16(1)
+	nextRTP := uint32(stream.spf)
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		capture, err := acquire(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			delay := backoffFor(attempt)
+			attempt++
+			log.Printf("[AUDIO] audio capture unavailable: %v (retrying in %v without interrupting video)", err, delay)
+			if err := sleepWithContext(ctx, delay); err != nil {
+				return err
+			}
+			continue
+		}
+
+		ready := s.firstFrameSent
+		if capture.finite {
+			ready = nil
+		}
+		startedAt := now()
+		stopOnCancel := context.AfterFunc(ctx, capture.Stop)
+		nextSeq, nextRTP, err = stream.playWithCursor(ctx, capture, audioPlayback{
+			ready: ready, now: now, clockAt: s.audioClockAt,
+			timingProtocol: s.timingProtocol, initialSeq: nextSeq, initialRTP: nextRTP,
+			keepStreamOpen: true,
+		})
+		finite := capture.finite
+		stopOnCancel()
+		capture.Stop()
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if finite && err == nil {
+			return nil
+		}
+		if errors.Is(err, net.ErrClosed) {
+			return err
+		}
+		if now().Sub(startedAt) >= 5*time.Second {
+			attempt = 0
+		}
+		delay := backoffFor(attempt)
+		attempt++
+		log.Printf("[AUDIO] audio stream interrupted (%v); recovering in %v without interrupting video", err, delay)
+		if err := sleepWithContext(ctx, delay); err != nil {
+			return err
+		}
+	}
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (playback audioPlayback) waitForVideo(ctx context.Context, capture *AudioCapture) error {
@@ -1481,17 +1586,37 @@ func (playback audioPlayback) waitForVideo(ctx context.Context, capture *AudioCa
 }
 
 func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture, playback audioPlayback) error {
+	_, _, err := audioStream.playWithCursor(ctx, capture, playback)
+	return err
+}
+
+func (audioStream *AudioStream) playWithCursor(ctx context.Context, capture *AudioCapture, playback audioPlayback) (uint16, uint32, error) {
 	mediaNow := playback.now
+	if mediaNow == nil {
+		mediaNow = time.Now
+	}
+	nextSeq := playback.initialSeq
+	nextRTP := playback.initialRTP
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() {
 		cancel()
-		audioStream.Close()
+		if !playback.keepStreamOpen {
+			audioStream.Close()
+		}
 		workers.Wait()
 	}()
 
+	// A live source may block indefinitely without returning an error.
+	// Stop only this capture, leaving video and negotiated sockets intact.
+	var watchdog *time.Timer
+	const stallLimit = 4 * time.Second
+	if playback.keepStreamOpen && !capture.finite {
+		watchdog = time.AfterFunc(stallLimit, capture.Stop)
+		defer watchdog.Stop()
+	}
 	if err := playback.waitForVideo(ctx, capture); err != nil {
-		return err
+		return nextSeq, nextRTP, err
 	}
 	spf := uint32(audioStream.spf)
 
@@ -1507,20 +1632,31 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	var firstFramePosition audioPCMFramePosition
 	var err error
 	catchupFrames := 0
+	var initialDrainStart time.Time
 	for firstFrameSize == 0 {
 		firstFrameSize, firstFramePosition, err = capture.readFramePosition(frameBuf)
+		if watchdog != nil && firstFrameSize > 0 {
+			watchdog.Reset(stallLimit)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return nextSeq, nextRTP, ctx.Err()
 			}
-			return fmt.Errorf("audio read first frame: %w", err)
+			return nextSeq, nextRTP, fmt.Errorf("audio read first frame: %w", err)
 		}
 		latencySamples := audioStream.currentLatencySamples()
 		if firstFrameSize > 0 && audioFrameIsStale(firstFramePosition.PTS, mediaNow(), latencySamples, minimumAudioSendLead) {
 			catchupFrames++
-			if catchupFrames >= maximumInitialCatchupFrames {
-				age := time.Since(firstFramePosition.PTS)
-				return fmt.Errorf("audio capture cannot meet %v playout lead after discarding %d stale frames (source age %v)",
+			exhausted := catchupFrames >= maximumInitialCatchupFrames
+			if playback.keepStreamOpen && !capture.finite {
+				if catchupFrames == 1 {
+					initialDrainStart = mediaNow()
+				}
+				exhausted = catchupFrames >= maxLiveDrainFrames || mediaNow().Sub(initialDrainStart) >= liveDrainTimeout
+			}
+			if exhausted {
+				age := mediaNow().Sub(firstFramePosition.PTS)
+				return nextSeq, nextRTP, fmt.Errorf("audio capture cannot meet %v playout lead after discarding %d stale frames (source age %v)",
 					audioLatencyDuration(latencySamples), catchupFrames, age)
 			}
 			firstFrameSize = 0
@@ -1555,7 +1691,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 		clockNow, timelineID = playback.clockAt(firstFramePosition.PTS)
 	}
 	if err := audioStream.sendSyncPacketAt(playback.timingProtocol, clockNow, timelineID, firstFrameRTP, true); err != nil {
-		return fmt.Errorf("audio initial clock mapping: %w", err)
+		return nextSeq, nextRTP, fmt.Errorf("audio initial clock mapping: %w", err)
 	}
 	dbg("[AUDIO] sent initial source clock mapping pts=%v sourceRTP=%d rtp=%d",
 		firstFramePosition.PTS, firstFramePosition.SourceRTP, firstFrameRTP)
@@ -1613,10 +1749,18 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 		defer workers.Done()
 		buf := make([]byte, 1024)
 		for {
+			if playback.keepStreamOpen {
+				_ = audioStream.ctrlConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			}
 			n, addr, err := audioStream.ctrlConn.ReadFrom(buf)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
+				}
+				if playback.keepStreamOpen {
+					if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+						continue
+					}
 				}
 				dbg("[AUDIO] control read error: %v", err)
 				return
@@ -1671,7 +1815,11 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	framePosition := firstFramePosition
 	framePTS := firstFramePosition.PTS
 	frameRTP := firstFrameRTP
+	nextRTP = firstFrameRTP + spf
 	lateFrames := 0
+	droppedLateFrames := 0
+	var drainStart time.Time
+	historySize := 0
 	lastTimingReportAt := time.Time{}
 	lastTimingReportRTP := firstFrameRTP
 	lastFrameSentAt := time.Time{}
@@ -1686,7 +1834,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return frameSeq, nextRTP, ctx.Err()
 		default:
 		}
 
@@ -1696,11 +1844,14 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 			useFirstFrame = false
 		} else {
 			n, framePosition, err = capture.readFramePosition(frameBuf)
+			if watchdog != nil && n > 0 {
+				watchdog.Reset(stallLimit)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
-					return ctx.Err()
+					return frameSeq, nextRTP, ctx.Err()
 				}
-				return fmt.Errorf("audio read frame: %w", err)
+				return frameSeq, nextRTP, fmt.Errorf("audio read frame: %w", err)
 			}
 			framePTS = framePosition.PTS
 		}
@@ -1713,29 +1864,51 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 			framePTS = firstFramePosition.PTS.Add(audioSamplesDuration(uint64(frameCount) * uint64(spf)))
 			framePosition.PTS = framePTS
 		}
-		// The source callback may deliver multiple frames after a scheduler stall.
-		// Preserve every complete frame and let the bounded burst sender catch up.
-		// Dropping a frame here creates an otherwise avoidable RTP/sample hole and
-		// forces the receiver to conceal it. Apple's real-time sender keeps queued
-		// messages continuous and feeds deadline misses back into its dynamic
-		// latency manager instead.
+		// Keep ordinary bursts intact. Only enter catch-up for severe lag.
 		latencySamples := audioStream.currentLatencySamples()
 		lowHeadroom := !usingFirstFrame && timestampedAudio &&
 			audioFrameIsStale(framePTS, mediaNow(), latencySamples, minimumAudioSendLead)
 		if lowHeadroom && audioStream.restoreLatencyAfterSenderGlitch() {
 			latencySamples = audioStream.currentLatencySamples()
 		}
+		// Drain complete frames before advancing the sender clock or
+		// filling redundancy history. Once draining, wait for positive
+		// playout lead instead of sending the tail of an expired queue.
+		if playback.keepStreamOpen && !capture.finite && timestampedAudio && !usingFirstFrame {
+			now := mediaNow()
+			age := now.Sub(framePTS)
+			if age > max(audioLatencyDuration(latencySamples)*2, 500*time.Millisecond) ||
+				(droppedLateFrames > 0 && audioFrameIsStale(framePTS, now, latencySamples, minimumAudioSendLead)) {
+				if droppedLateFrames == 0 {
+					drainStart = now
+				}
+				droppedLateFrames++
+				if droppedLateFrames >= maxLiveDrainFrames || now.Sub(drainStart) >= liveDrainTimeout {
+					return frameSeq, nextRTP, fmt.Errorf("persistent stale audio backlog: %d frames in %v, age %v", droppedLateFrames, now.Sub(drainStart), age)
+				}
+				continue
+			}
+		}
 		if frameCount > 0 {
 			if timestampedAudio {
 				announceMu.Lock()
 				var reset bool
 				frameRTP, reset = rtpClock.mapFramePosition(framePosition, spf)
+				if droppedLateFrames > 0 {
+					// Announce the fresh sample's position, preserving the real
+					// source gap. Never replay pre-stall redundancy across it.
+					reset = true
+					historySize = 0
+					redHistory = redHistory[:0]
+					dbg("[AUDIO] resumed live audio after draining %d frames in %v", droppedLateFrames, mediaNow().Sub(drainStart))
+					droppedLateFrames = 0
+				}
 				if reset {
 					clockNow, timelineID := playback.clockAt(framePTS)
 					err := audioStream.sendSyncPacketAt(playback.timingProtocol, clockNow, timelineID, frameRTP, true)
 					announceMu.Unlock()
 					if err != nil {
-						return fmt.Errorf("audio reset clock mapping: %w", err)
+						return frameSeq, frameRTP + spf, fmt.Errorf("audio reset clock mapping: %w", err)
 					}
 					dbg("[AUDIO] reset source clock mapping pts=%v rtp=%d", framePTS, frameRTP)
 				} else {
@@ -1745,6 +1918,7 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 				frameRTP += spf
 			}
 		}
+		nextRTP = frameRTP + spf
 
 		payload := make([]byte, n)
 		copy(payload, frameBuf[:n])
@@ -1776,20 +1950,20 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 		if !useRedundancy {
 			// Single-send: send each frame once
 			if _, err := sendPacket(payload, frameRTP, frameSeq, audioDataPayloadType, nil); err != nil {
-				return fmt.Errorf("audio send: %w", err)
+				return frameSeq, nextRTP, fmt.Errorf("audio send: %w", err)
 			}
 		} else if audioStream.rfc2198 {
 			redPayload := composeAudioREDPayload(payload, frameRTP, redHistory, audioStream.maximumPlainAudioPayloadBytes())
 			clearPrefix, headerErr := audioREDHeaderLength(redPayload)
 			if headerErr != nil {
-				return fmt.Errorf("compose audio redundancy: %w", headerErr)
+				return frameSeq, nextRTP, fmt.Errorf("compose audio redundancy: %w", headerErr)
 			}
 			redundantFrames = (clearPrefix - 1) / 4
 			if err := burstLimiter.wait(ctx); err != nil {
-				return err
+				return frameSeq, nextRTP, err
 			}
 			if err := audioStream.sendAudioREDPacket(redPayload, payload, frameRTP, frameSeq); err != nil {
-				return fmt.Errorf("audio send: %w", err)
+				return frameSeq, nextRTP, fmt.Errorf("audio send: %w", err)
 			}
 			if len(redHistory) == audioRedundancyCount {
 				copy(redHistory, redHistory[1:])
@@ -1799,25 +1973,25 @@ func (audioStream *AudioStream) play(ctx context.Context, capture *AudioCapture,
 		} else {
 			retransmitBuf[retransmitIdx] = audioFrame{payload: payload, rtpTime: frameRTP, seq: frameSeq}
 			retransmitIdx = (retransmitIdx + 1) % retransmitDepth
-			available := min(frameCount, retransmitDepth)
+			historySize = min(historySize+1, retransmitDepth)
 			// Apple's APMessageRingCopyNextBurst starts with the next unsent
 			// message, then walks backward through its configured payload
 			// redundancy. Send the deadline-sensitive current frame before its
 			// recovery copies so congestion cannot make new audio wait behind old
 			// packets.
-			for age := 0; age < available; age++ {
+			for age := 0; age < historySize; age++ {
 				index := (retransmitIdx - 1 - age + retransmitDepth) % retransmitDepth
 				frame := &retransmitBuf[index]
 				if age == 0 {
 					if _, err := sendPacket(frame.payload, frame.rtpTime, frame.seq, audioDataPayloadType, nil); err != nil {
-						return fmt.Errorf("audio send: %w", err)
+						return frameSeq, nextRTP, fmt.Errorf("audio send: %w", err)
 					}
 				} else {
 					if err := burstLimiter.wait(ctx); err != nil {
-						return err
+						return frameSeq, nextRTP, err
 					}
 					if err := audioStream.resendRememberedAudioPacket(frame.seq); err != nil {
-						return fmt.Errorf("audio redundancy send: %w", err)
+						return frameSeq + 1, nextRTP, fmt.Errorf("audio redundancy send: %w", err)
 					}
 				}
 			}

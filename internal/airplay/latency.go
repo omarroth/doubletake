@@ -226,6 +226,11 @@ func dynamicAudioLatencyTiers(initialSamples uint32) ([]uint32, bool) {
 	return nil, false
 }
 
+const (
+	minAdaptiveAudioLatency = 5 * time.Millisecond
+	maxAdaptiveAudioLatency = 2 * time.Second
+)
+
 // SharedPlayoutLatency provides a common budget for all daemon destinations.
 // A quarter second absorbs the existing bounded capture/fan-out stall window;
 // the explicit joint latency option remains authoritative.
