@@ -167,6 +167,56 @@ func (r fixedAgeVideoReader) ReadVideoAccessUnit() (VideoAccessUnit, error) {
 	return frame, nil
 }
 
+func TestNativeHEVCProbe(t *testing.T) {
+	original := openNativeVideo
+	t.Cleanup(func() { openNativeVideo = original })
+	for _, tc := range []struct {
+		name     string
+		hardware bool
+		reader   fixedAgeVideoReader
+		want     bool
+	}{
+		{"hardware", true, fixedAgeVideoReader{10 * time.Millisecond, true}, true},
+		{"software", false, fixedAgeVideoReader{10 * time.Millisecond, true}, false},
+		{"late", true, fixedAgeVideoReader{600 * time.Millisecond, true}, false},
+		{"missing timestamps", true, fixedAgeVideoReader{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capture := &ScreenCapture{frames: tc.reader, format: CaptureFormat{HardwareEncoded: tc.hardware}}
+			openNativeVideo = func(_, _ context.Context, cfg CaptureConfig, test bool) (*ScreenCapture, error) {
+				if !test || cfg.VideoCodec != VideoCodecHEVC || cfg.FPS != 30 || cfg.MaxWidth != 3840 || cfg.MaxHeight != 2160 {
+					t.Fatalf("unexpected probe capture: %+v, test %v", cfg, test)
+				}
+				return capture, nil
+			}
+			ok, lead := probeNativeHEVC(30)
+			if ok != tc.want || (lead > 0) != tc.want || !capture.stopped {
+				t.Fatalf("probe = %v, lead = %v, stopped = %v", ok, lead, capture.stopped)
+			}
+		})
+	}
+}
+
+func TestNativeHEVCHardwareFallback(t *testing.T) {
+	original := openNativeVideo
+	t.Cleanup(func() { openNativeVideo = original })
+	var capture *ScreenCapture
+	openNativeVideo = func(_, _ context.Context, _ CaptureConfig, _ bool) (*ScreenCapture, error) {
+		capture = &ScreenCapture{}
+		return capture, nil
+	}
+	ctx := context.Background()
+	cfg := CaptureConfig{VideoCodec: VideoCodecHEVC}
+	if _, err := startNativeCapture(ctx, ctx, cfg, false, true); err == nil || !capture.stopped {
+		t.Fatal("automatic HEVC kept a software encoder after hardware became unavailable")
+	}
+	forced, err := startNativeCapture(ctx, ctx, cfg, false, false)
+	if err != nil || forced.stopped {
+		t.Fatalf("explicit software HEVC failed: %v", err)
+	}
+	forced.Stop()
+}
+
 func TestMeasureVideoCaptureLatencyUsesProductionSourceAge(t *testing.T) {
 	capture := &ScreenCapture{
 		frames: fixedAgeVideoReader{age: 100 * time.Millisecond, pts: true},

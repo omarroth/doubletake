@@ -508,7 +508,7 @@ func (p *CapturePreparation) startWithContextAndCodec(lifetime context.Context, 
 	streamSize := p.streamSize
 	if !HasInProcessGStreamer() && openNativeVideo != nil {
 		p.mu.Unlock()
-		return openNativeVideo(startupCtx, captureCtx, cfg, kind == capturePreparationTest)
+		return startNativeCapture(startupCtx, captureCtx, cfg, kind == capturePreparationTest, requested == VideoCodecAuto)
 	}
 	timestampedOutput := supportsTimestampedVideoOutput(cfg.VideoCodec)
 	p.pwFd = nil
@@ -824,6 +824,18 @@ func MeasureVideoCaptureLatency(ctx context.Context, capture *ScreenCapture, fps
 }
 
 func probeAutomaticHEVC(fps int) (bool, time.Duration) {
+	return probe4KHEVC(fps, "nvenc", func(ctx context.Context, cfg CaptureConfig) (*ScreenCapture, error) {
+		encoder, err := selectGstEncoderWithProbe(cfg, hasGstElement, false)
+		if err != nil {
+			return nil, err
+		}
+		return startPreparedTestCapture(ctx, cfg, encoder, true)
+	})
+}
+
+// Measure source-to-encoder latency with the same 4K Main test stream and
+// presentation budget across native and GStreamer capture backends.
+func probe4KHEVC(fps int, hwaccel string, start func(context.Context, CaptureConfig) (*ScreenCapture, error)) (bool, time.Duration) {
 	if fps <= 0 {
 		fps = 30
 	}
@@ -832,17 +844,12 @@ func probeAutomaticHEVC(fps int) (bool, time.Duration) {
 	cfg := CaptureConfig{
 		FPS:        fps,
 		Bitrate:    maxVideoBitrateKbps,
-		HWAccel:    "nvenc",
+		HWAccel:    hwaccel,
 		VideoCodec: VideoCodecHEVC,
 		MaxWidth:   3840,
 		MaxHeight:  2160,
 	}
-	encoder, err := selectGstEncoderWithProbe(cfg, hasGstElement, false)
-	if err != nil {
-		dbg("[CAPTURE] automatic HEVC encoder probe failed: %v", err)
-		return false, 0
-	}
-	capture, err := startPreparedTestCapture(ctx, cfg, encoder, true)
+	capture, err := start(ctx, cfg)
 	if err != nil {
 		dbg("[CAPTURE] automatic HEVC pipeline probe failed: %v", err)
 		return false, 0
@@ -863,16 +870,18 @@ func automaticHEVCProfile(hwaccel string, fps int) (bool, time.Duration) {
 	if !automaticHEVCAvailableWithProbe(hwaccel, hasGstElement) {
 		return false, 0
 	}
+	return cachedAutomaticHEVCProfile(fps, probeAutomaticHEVC)
+}
+
+// The GStreamer and native capture paths are mutually exclusive builds.
+func cachedAutomaticHEVCProfile(fps int, probe func(int) (bool, time.Duration)) (bool, time.Duration) {
 	if fps <= 0 {
 		fps = 30
 	}
 	value, _ := automaticHEVCProbeResults.LoadOrStore(fps, &automaticHEVCProbeResult{})
 	result := value.(*automaticHEVCProbeResult)
 	result.once.Do(func() {
-		// Factory presence alone does not prove that the installed NVIDIA stack
-		// can sustain timestamped 4K HEVC Main within a useful presentation budget.
-		// Exercise the actual capture suffix and retain its source-to-AU p95.
-		result.ok, result.lead = probeAutomaticHEVC(fps)
+		result.ok, result.lead = probe(fps)
 		if result.ok {
 			dbg("[CAPTURE] automatic HEVC 4K Main %dfps probe passed (minimum video lead %v)", fps, result.lead)
 		} else {

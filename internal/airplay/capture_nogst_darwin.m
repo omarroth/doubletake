@@ -31,6 +31,7 @@ API_AVAILABLE(macos(13.0))
     CMTime _audioPTS;
     int _audioOffset;
     int _fps;
+    int _warmupFrames;
     BOOL _stopped;
     BOOL _firstKeyFrame;
     BOOL _forceKeyFrame;
@@ -42,7 +43,7 @@ API_AVAILABLE(macos(13.0))
 - (instancetype)initAudio:(BOOL)audio;
 - (OSStatus)configureEncoder:(CMVideoCodecType)codec width:(int)width height:(int)height
     fps:(int)fps bitrate:(int)bitrate useHardware:(BOOL)useHardware;
-- (void)startDisplay:(BOOL)cursor;
+- (void)startDisplay:(BOOL)cursor warmup:(int)warmup;
 - (void)startPattern;
 - (void)startIdleTimer;
 - (void)shutdown;
@@ -117,7 +118,8 @@ static void DTOnEncoded(void *context, void *frame, OSStatus status,
     return noErr;
 }
 
-- (void)startDisplay:(BOOL)cursor {
+- (void)startDisplay:(BOOL)cursor warmup:(int)warmup {
+    _warmupFrames = warmup;
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
         completionHandler:^(SCShareableContent *content, NSError *error) {
         if (error) {
@@ -225,16 +227,19 @@ static void DTOnEncoded(void *context, void *frame, OSStatus status,
 // surface so a new receiver can still get an IDR on a static desktop.
 - (void)startIdleTimer {
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _captureQueue);
-    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
-        100 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    // ScreenCaptureKit can go idle after a single picture. Keep feeding the
+    // current surface during the live HEVC measurement, then return to idle.
+    uint64_t interval = _warmupFrames ? NSEC_PER_SEC / _fps : 100 * NSEC_PER_MSEC;
+    dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, interval), interval, 500000);
     __weak DTMacCapture *owner = self;
     dispatch_source_set_event_handler(_timer, ^{
         DTMacCapture *self = owner;
         if (!self || !self->_lastImage) return;
         CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
         [self->_ready lock];
-        BOOL due = self->_forceKeyFrame || DTTimeNS(CMTimeSubtract(now, self->_lastSubmitted)) >= 500000000;
-        if (due) self->_forceKeyFrame = YES;
+        BOOL due = self->_warmupFrames > 0 || self->_forceKeyFrame ||
+            DTTimeNS(CMTimeSubtract(now, self->_lastSubmitted)) >= 500000000;
+        if (due && !self->_warmupFrames) self->_forceKeyFrame = YES;
         [self->_ready unlock];
         if (due) [self submit:self->_lastImage time:now];
     });
@@ -268,6 +273,11 @@ static void DTOnEncoded(void *context, void *frame, OSStatus status,
     DTMacPacket *packet = _packets.firstObject;
     if (packet) [_packets removeObjectAtIndex:0];
     else *error = _error;
+    // Count frames delivered to the reader, allowing for encoder delay.
+    if (packet && !_stopped && _warmupFrames > 0 && --_warmupFrames == 0) {
+        dispatch_source_set_timer(_timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+            100 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    }
     [_ready broadcast];
     [_ready unlock];
     return packet;
@@ -482,7 +492,7 @@ static void DTOnEncoded(void *context, void *frame, OSStatus status,
 @end
 
 void *dt_mac_open(int audio, int test, int width, int height, int fps, int bitrate,
-        int hevc, int hardware, int cursor, int *using_hardware, char **message) {
+        int hevc, int hardware, int cursor, int warmup, int *using_hardware, char **message) {
     @autoreleasepool {
         if (@available(macOS 13.0, *)) {
             DTMacCapture *capture = [[DTMacCapture alloc] initAudio:audio];
@@ -497,7 +507,7 @@ void *dt_mac_open(int audio, int test, int width, int height, int fps, int bitra
                 *using_hardware = capture.hardware;
             }
             if (test) [capture startPattern];
-            else [capture startDisplay:cursor];
+            else [capture startDisplay:cursor warmup:warmup];
             return (__bridge_retained void *)capture;
         }
         *message = strdup("native capture requires macOS 13 or later");

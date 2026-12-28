@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"time"
 )
 
 // A native build registers the capture paths supported by its operating system.
@@ -26,5 +27,29 @@ func prepareNativeVideo(ctx context.Context, cfg CaptureConfig, test bool) (*Cap
 	if test {
 		kind = capturePreparationTest
 	}
-	return &CapturePreparation{ctx: ctx, cfg: cfg, kind: kind, timestampedOutput: true}, nil
+	p := &CapturePreparation{ctx: ctx, cfg: cfg, kind: kind, timestampedOutput: true}
+	if runtime.GOOS == "darwin" && cfg.VideoCodec == VideoCodecAuto && cfg.HWAccel != "none" {
+		p.automaticHEVCAvail, p.measuredVideoLatency = cachedAutomaticHEVCProfile(cfg.FPS, probeNativeHEVC)
+	}
+	return p, nil
+}
+
+// Exercise the same native encoder as a real session without requesting
+// desktop access. The live encoder must still pass the hardware check below.
+func probeNativeHEVC(fps int) (bool, time.Duration) {
+	return probe4KHEVC(fps, "auto", func(ctx context.Context, cfg CaptureConfig) (*ScreenCapture, error) {
+		return startNativeCapture(ctx, ctx, cfg, true, true)
+	})
+}
+
+func startNativeCapture(startup, lifetime context.Context, cfg CaptureConfig, test, automatic bool) (*ScreenCapture, error) {
+	capture, err := openNativeVideo(startup, lifetime, cfg, test)
+	if err != nil {
+		return nil, err
+	}
+	if automatic && cfg.VideoCodec == VideoCodecHEVC && !capture.Format().HardwareEncoded {
+		capture.Stop()
+		return nil, fmt.Errorf("automatic HEVC requires a hardware encoder")
+	}
+	return capture, nil
 }

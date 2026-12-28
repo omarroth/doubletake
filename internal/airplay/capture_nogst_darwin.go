@@ -8,7 +8,7 @@ package airplay
 #include <stdint.h>
 #include <stdlib.h>
 void *dt_mac_open(int audio, int test, int width, int height, int fps, int bitrate,
-	int hevc, int hardware, int cursor, int *using_hardware, char **message);
+	int hevc, int hardware, int cursor, int warmup, int *using_hardware, char **message);
 int dt_mac_pull(void *handle, void **data, size_t *length, int64_t *age, char **message);
 void dt_mac_retain(void *handle);
 void dt_mac_release(void *handle);
@@ -56,9 +56,13 @@ func macBool(v bool) C.int {
 func openMacCapture(cfg CaptureConfig, audio, test bool, cancel context.CancelFunc) (*macCapture, bool, error) {
 	var hardware C.int
 	var message *C.char
+	var warmup C.int
+	if !audio && !test && cfg.VideoCodec == VideoCodecHEVC && !HasExplicitTargetLatency() {
+		warmup = liveHEVCProbeWarmupFrames + liveHEVCProbeFrames
+	}
 	handle := C.dt_mac_open(macBool(audio), macBool(test), C.int(cfg.MaxWidth), C.int(cfg.MaxHeight),
 		C.int(cfg.FPS), C.int(captureBitrateKbps(cfg)*1000), macBool(cfg.VideoCodec == VideoCodecHEVC),
-		macBool(cfg.HWAccel != "none"), macBool(cfg.ShowCursor), &hardware, &message)
+		macBool(cfg.HWAccel != "none"), macBool(cfg.ShowCursor), warmup, &hardware, &message)
 	if message != nil {
 		defer C.free(unsafe.Pointer(message))
 	}
