@@ -31,7 +31,7 @@ buildGoModule {
   passthru = { inherit gstPlugins; };
 
   # Run `nix build` with lib.fakeHash and copy the reported hash here after go.mod/go.sum change.
-  vendorHash = "sha256-XOUpy/2uNOSMgAmxc7ZcjXWKn90Owswm+buAoZSaE54=";
+  vendorHash = "sha256-4C3yh2QR4QEqX7Hv1tZ0iqsp4taZ0WRMJjD/NTkziJE=";
 
   nativeBuildInputs = [ pkg-config makeWrapper installShellFiles ];
   buildInputs = [
