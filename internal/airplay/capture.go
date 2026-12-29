@@ -2259,7 +2259,8 @@ func selectGstEncoderWithProbe(cfg CaptureConfig, hasElement func(string) bool, 
 				"tune=zerolatency",
 				"speed-preset=superfast",
 				fmt.Sprintf("bitrate=%d", bitrate),
-				fmt.Sprintf("vbv-buf-capacity=%d", vbvBuf),
+				// x264enc takes vbv-buf-capacity in milliseconds, not kbit.
+				fmt.Sprintf("vbv-buf-capacity=%d", vbvBufferMillis(vbvBuf, bitrate)),
 				fmt.Sprintf("key-int-max=%d", keyframeInterval),
 				"pass=0",
 				fmt.Sprintf("option-string=vbv-maxrate=%d", maxrate),
@@ -2483,6 +2484,15 @@ func keyframeIntervalFrames(fps int) int {
 // and FPS. Sized at ~2 frames of data — enough headroom for the encoder to
 // handle scene changes without severe quality oscillation, but tight enough to
 // prevent large burst spikes that choke Wi-Fi links.
+// vbvBufferMillis converts a VBV size in kbit to the playout duration x264enc's
+// vbv-buf-capacity property expects, at the encoder's target bitrate.
+func vbvBufferMillis(vbvKbit, bitrateKbps int) int {
+	if vbvKbit <= 0 || bitrateKbps <= 0 {
+		return 1
+	}
+	return max(1, (vbvKbit*1000+bitrateKbps/2)/bitrateKbps)
+}
+
 func vbvBufferKbit(bitrateKbps, fps int) int {
 	if bitrateKbps <= 0 || fps <= 0 {
 		return 300
