@@ -2,10 +2,10 @@
 # Run ../install.sh rather than makepkg directly.
 pkgname=doubletake-cast
 pkgver=0.7.0
-pkgrel=2
+pkgrel=3
 pkgdesc="Tray app that uses a TV as an extra display over AirPlay, with doubletake built in"
 arch=(x86_64 aarch64)
-url="https://github.com/omarroth/doubletake"
+url="https://github.com/void4121/doubletake-gui"
 license=(LGPL-3.0-or-later)
 depends=(python python-pyqt6 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad
          gst-plugins-ugly gst-libav gst-plugin-pipewire libpulse)
@@ -29,7 +29,5 @@ package() {
     install -Dm644 "icon-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/doubletake-cast.png"
   done
   install -Dm644 -t "$pkgdir/usr/share/licenses/doubletake-cast" ../LICENSE ../COPYING.GPL
-  install -d "$pkgdir/usr/bin"
-  printf '#!/bin/sh\nexec python3 /usr/lib/doubletake-cast/doubletake_cast.py "$@"\n' > "$pkgdir/usr/bin/doubletake-cast"
-  chmod 755 "$pkgdir/usr/bin/doubletake-cast"
+  install -Dm755 launcher.sh "$pkgdir/usr/bin/doubletake-cast"
 }

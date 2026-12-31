@@ -8,3 +8,9 @@ Terminal=false
 Categories=AudioVideo;Video;
 Keywords=roku;tv;airplay;cast;mirror;screen;
 StartupWMClass=doubletake-cast
+Actions=uninstall;
+
+[Desktop Action uninstall]
+Name=Uninstall DoubleTake Cast
+Icon=edit-delete
+Exec=doubletake-cast uninstall --gui
