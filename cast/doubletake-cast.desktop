@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DoubleTake Cast
+Comment=Use your TV as an extra display over AirPlay
+Exec=doubletake-cast
+Icon=doubletake-cast
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=roku;tv;airplay;cast;mirror;screen;
+StartupWMClass=doubletake-cast

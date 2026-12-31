@@ -1,0 +1,35 @@
+# Builds doubletake and the DoubleTake Cast tray app into one package.
+# Run ../install.sh rather than makepkg directly.
+pkgname=doubletake-cast
+pkgver=0.7.0
+pkgrel=2
+pkgdesc="Tray app that uses a TV as an extra display over AirPlay, with doubletake built in"
+arch=(x86_64 aarch64)
+url="https://github.com/omarroth/doubletake"
+license=(LGPL-3.0-or-later)
+depends=(python python-pyqt6 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad
+         gst-plugins-ugly gst-libav gst-plugin-pipewire libpulse)
+makedepends=(go git)
+optdepends=("krfb: extra display on KDE Plasma"
+            "gst-plugin-va: AMD and Intel screen capture and encoding")
+options=(!debug)
+
+build() {
+  make -C "$startdir/.." doubletake BUILD_DIR="$srcdir/out"
+}
+
+package() {
+  cd "$startdir"
+  local lib="$pkgdir/usr/lib/doubletake-cast" size
+  install -Dm755 "$srcdir/out/doubletake" "$lib/doubletake"
+  install -Dm644 doubletake_cast.py "$lib/doubletake_cast.py"
+  install -Dm644 doubletake-cast.desktop "$pkgdir/usr/share/applications/doubletake-cast.desktop"
+  install -Dm644 doubletake-cast.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/doubletake-cast.svg"
+  for size in 32 48 64 128 256; do
+    install -Dm644 "icon-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/doubletake-cast.png"
+  done
+  install -Dm644 -t "$pkgdir/usr/share/licenses/doubletake-cast" ../LICENSE ../COPYING.GPL
+  install -d "$pkgdir/usr/bin"
+  printf '#!/bin/sh\nexec python3 /usr/lib/doubletake-cast/doubletake_cast.py "$@"\n' > "$pkgdir/usr/bin/doubletake-cast"
+  chmod 755 "$pkgdir/usr/bin/doubletake-cast"
+}

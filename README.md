@@ -1,5 +1,10 @@
 # doubletake
 
+> **DoubleTake Cast fork.** This fork adds a tray app in [`cast/`](cast/) that can use a TV
+> as an extra display. On Arch-based systems, `./install.sh` builds and installs the app with
+> doubletake included. The sender itself is unmodified and comes from
+> [omarroth/doubletake](https://github.com/omarroth/doubletake), under the same license.
+
 Mirror a desktop and audio to Apple TV, macOS, and compatible AirPlay receivers.
 
 - Screen capture on Linux (Wayland and X11), macOS, and Windows.
