@@ -5,7 +5,7 @@ pkgver=0.7.0
 pkgrel=3
 pkgdesc="Tray app that uses a TV as an extra display over AirPlay, with doubletake built in"
 arch=(x86_64 aarch64)
-url="https://github.com/void4121/doubletake-gui"
+url="https://github.com/void4121/DoubleTake-Cast"
 license=(LGPL-3.0-or-later)
 depends=(python python-pyqt6 gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad
          gst-plugins-ugly gst-libav gst-plugin-pipewire libpulse)

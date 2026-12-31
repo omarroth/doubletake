@@ -1,13 +1,58 @@
-# doubletake
+<img src="cast/icon-128.png" alt="" width="72">
 
-> **DoubleTake Cast fork.** This fork adds a tray app in [`cast/`](cast/) that can use a TV
-> as an extra display. The sender itself is unmodified and comes from
-> [omarroth/doubletake](https://github.com/omarroth/doubletake), under the same license.
->
-> Install or update on Arch-based systems:
-> `bash <(curl -fsSL https://raw.githubusercontent.com/void4121/doubletake-gui/main/install.sh)`
->
-> Uninstall: `doubletake-cast uninstall`
+# DoubleTake Cast
+
+A Linux tray app that uses your TV as an extra monitor over AirPlay. It wraps
+[doubletake](https://github.com/omarroth/doubletake), which is built in, so
+there is nothing else to download.
+
+- Use the TV as an extra display, or copy a screen you already have.
+- Adjust bitrate, frame rate, resolution, buffer and encoder.
+- Connect, mute and disconnect from the tray icon.
+
+## Install
+
+For CachyOS, Arch and other Arch-based systems. Run this as your normal user:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/void4121/DoubleTake-Cast/main/install.sh)
+```
+
+Then open **DoubleTake Cast** from your start menu. To update, run the same command again.
+
+The extra display needs KDE Plasma or Hyprland on Wayland. Other desktops can
+still copy a screen. The TV needs AirPlay turned on and must be on the same network.
+
+## Use
+
+1. Pick your TV and leave **Show** on "Extra display (third monitor)".
+2. Press **Connect**, and enter the code if the TV shows one.
+3. If your desktop asks what to share, choose **DoubleTake-TV**.
+
+Closing the window keeps the app in the tray. If the picture is choppy, try the
+**Steady (weak Wi-Fi)** preset or set the bitrate yourself.
+
+## Uninstall
+
+```bash
+doubletake-cast uninstall
+```
+
+This asks whether to also remove your settings and TV pairing. You can also
+right-click the app in the start menu and choose **Uninstall DoubleTake Cast**,
+which keeps them.
+
+## Credits and license
+
+The AirPlay sender is [omarroth/doubletake](https://github.com/omarroth/doubletake),
+unmodified. This project uses the same license, [LGPL-3.0-or-later](LICENSE).
+
+---
+
+# doubletake documentation
+
+The rest of this page is doubletake's own README. You don't need its install
+steps to use DoubleTake Cast.
 
 Mirror a desktop and audio to Apple TV, macOS, and compatible AirPlay receivers.
 

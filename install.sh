@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Installs or updates DoubleTake Cast (doubletake included) on Arch-based systems.
 # Works from a copy of this repository, or on its own:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/void4121/doubletake-gui/main/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/void4121/DoubleTake-Cast/main/install.sh)
 # Uninstall with: doubletake-cast uninstall
 set -euo pipefail
-repo="https://github.com/void4121/doubletake-gui"
+repo="https://github.com/void4121/DoubleTake-Cast"
 : "${HOME:?HOME is not set}"
 
 main() {
