@@ -32,6 +32,23 @@ still copy a screen. The TV needs AirPlay turned on and must be on the same netw
 Closing the window keeps the app in the tray. If the picture is choppy, try the
 **Steady (weak Wi-Fi)** preset or set the bitrate yourself.
 
+### Which TVs work
+
+The app lists AirPlay devices it finds on your network, so it isn't tied to one
+TV. That includes Apple TV and many Roku, Samsung, TCL and Hisense models; see the
+[tested receivers](docs/compatibility.md#receivers-tested). Chromecast-only and
+Miracast-only devices won't show up.
+
+If your TV isn't listed, check that AirPlay is on and that it isn't on a guest
+network. You can also type its IP address into the **TV** box.
+
+If it's listed but won't connect, your firewall may be blocking it. With `ufw`, use
+your TV's IP address here:
+
+```bash
+sudo ufw allow from 192.168.1.77 proto udp to any port 60000:60010
+```
+
 ## Uninstall
 
 ```bash
